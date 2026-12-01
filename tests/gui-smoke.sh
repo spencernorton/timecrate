@@ -145,20 +145,36 @@ class Probe(Adw.Application):
             try:
                 if state["phase"] == 0:
                     # status/list are async; give them a turn, then assert what rendered
-                    if not win.status:
+                    if not (win.status and win.kit_names):
                         return True
                     if win.p_cloud.get_label() != "13 KITS":
                         failures.append("cloud pill is %r, expected '13 KITS'" % win.p_cloud.get_label())
-                    if win.p_drill.get_label() != "NEVER RUN":
-                        failures.append("drill pill is %r for an empty drill_last" % win.p_drill.get_label())
-                    if win.p_escrow.get_label() != "ACTION NEEDED":
-                        failures.append("escrow pill is %r for escrow_confirmed=false" % win.p_escrow.get_label())
-                    if "2 kept" not in win.r_local.get_subtitle():
-                        failures.append("local copies row ignored local_kits=2: %r" % win.r_local.get_subtitle())
-                    if "timecrate.conf" not in win.r_conf.get_subtitle():
-                        failures.append("config row does not name the loaded file: %r" % win.r_conf.get_subtitle())
-                    if len(win.kit_names) != 3:
-                        failures.append("kit list has %d rows, expected 3" % len(win.kit_names))
+                    if not win.escrow_banner.get_revealed():
+                        failures.append("escrow banner hidden for escrow_confirmed=false")
+                    if not win.local_banner.get_revealed() or "2 local" not in win.local_banner.get_title():
+                        failures.append("local banner ignored local_kits=2: %r" % win.local_banner.get_title())
+                    if "Drill never run" not in win.operation_step.get_label():
+                        failures.append("idle summary missed drill status: %r" % win.operation_step.get_label())
+                    # BackupCalendar: auto-jumps to July 2026 (newest kit) with accent blocks and filtering
+                    from datetime import date
+                    if (win.calendar.year, win.calendar.month) != (2026, 7):
+                        failures.append("calendar opened on %d-%02d instead of 2026-07"
+                                        % (win.calendar.year, win.calendar.month))
+                    for day_num in (27, 28, 29):
+                        cell = win.calendar.cell_for_date(date(2026, 7, day_num))
+                        if not cell or not cell["button"].has_css_class("has-backup"):
+                            failures.append("calendar day 2026-07-%02d missing .has-backup" % day_num)
+                    empty_cell = win.calendar.cell_for_date(date(2026, 7, 15))
+                    if not empty_cell or empty_cell["button"].has_css_class("has-backup"):
+                        failures.append("calendar empty day 2026-07-15 wrongly marked .has-backup")
+                    win.calendar.select_date(date(2026, 7, 29))
+                    if len(win.kit_rows) != 1 or not win.calendar.btn_restore_day.get_visible():
+                        failures.append("selecting 2026-07-29 filtered to %d rows (restore visible=%r)"
+                                        % (len(win.kit_rows), win.calendar.btn_restore_day.get_visible()))
+                    win.calendar.clear_selection()
+                    if len(win.kit_names) != 3 or len(win.kit_rows) != 3:
+                        failures.append("kit list has %d/%d rows after clear, expected 3"
+                                        % (len(win.kit_names), len(win.kit_rows)))
                     if win.kit_stack.get_visible_child_name() != "list":
                         failures.append("kit stack shows %r" % win.kit_stack.get_visible_child_name())
                     # sizes: the rows are newest-first, so row 0 is the 18 MB kit
@@ -290,25 +306,21 @@ class Probe(Adw.Application):
                     return True
                 if state["phase"] == 35:
                     rp = state["dlg"].remote_page
-                    if "dropbox:Backup/TIMECRATE" not in (rp.r_path.get_subtitle() or ""):
-                        failures.append("remote page did not show the folder: %r" % rp.r_path.get_subtitle())
+                    path_sub = rp.r_path.get_subtitle() or ""
+                    if "dropbox:Backup/TIMECRATE" not in path_sub:
+                        failures.append("remote page did not show the folder: %r" % path_sub)
                     if rp.p_reach.get_label() != "OK":
                         failures.append("reachable pill is %r for a reachable remote" % rp.p_reach.get_label())
-                    # the quota is reported by the provider; saying otherwise is the bug this
-                    # field was added for
-                    if "of" not in (rp.r_quota.get_subtitle() or ""):
-                        failures.append("quota not rendered: %r" % rp.r_quota.get_subtitle())
+                    # the quota is reported by the provider inside the consolidated Folder row
+                    if "of" not in path_sub:
+                        failures.append("quota not rendered in Folder row: %r" % path_sub)
                     if rp.btn_connect.get_label() != "Re-authorise…":
                         failures.append("connect button says %r for an already-configured remote"
                                         % rp.btn_connect.get_label())
-                    # the provider choice starts from the configured remote (dropbox here), and
-                    # Drive reports its own sign-in state beside it
+                    # the provider choice starts from the configured remote (dropbox here)
                     if rp.provider_row.get_selected() != 1:
                         failures.append("provider combo is %d for a dropbox remote"
                                         % rp.provider_row.get_selected())
-                    if "not signed in" not in (rp.r_drive.get_subtitle() or ""):
-                        failures.append("drive row rendered %r with no Drive sign-in"
-                                        % rp.r_drive.get_subtitle())
                     if "@" not in (rp.r_account.get_subtitle() or ""):
                         failures.append("account not shown: %r" % rp.r_account.get_subtitle())
                     # Reconnecting an existing Drive account must reach OAuth rather than
@@ -324,7 +336,7 @@ class Probe(Adw.Application):
                     if not calls or "--reauthorize" not in calls[0]:
                         failures.append("Drive reconnect omitted --reauthorize: %r" % calls)
                     # nothing token-shaped may ever reach the UI
-                    for w in (rp.r_token, rp.r_account, rp.r_path):
+                    for w in (rp.r_account, rp.r_path):
                         t = (w.get_subtitle() or "")
                         if "access_token" in t or "refresh_token" in t:
                             failures.append("token material rendered in %r" % t)
@@ -1031,10 +1043,10 @@ class Probe(Adw.Application):
             lp = tcgui.RemotePage(win)
             yield; yield
             del os.environ["TC_STUB_LOCAL"]
-            check(not lp.r_account.get_visible() and not lp.r_token.get_visible(),
-                  "a local folder still shows Account / Authorisation")
+            check(not lp.r_account.get_visible(),
+                  "a local folder still shows Account")
             check(lp.r_path.get_title() == "Folder on this computer"
-                  and lp.r_path.get_subtitle() == LOCAL, "local folder row: %r" % lp.r_path.get_subtitle())
+                  and LOCAL in lp.r_path.get_subtitle(), "local folder row: %r" % lp.r_path.get_subtitle())
             check(lp.p_reach.get_label() == "OK" and lp.btn_test.get_sensitive(),
                   "reachable/test lost for a local folder")
             check(not lp.btn_disconnect.get_sensitive(), "Forget offered for a local folder")
@@ -1175,10 +1187,11 @@ class Probe(Adw.Application):
             for _ in range(4):
                 yield
             page = dlg.remote_page
-            if "gdrive:<folder>" not in page.r_drive.get_subtitle():
-                failures.append("the Google Drive row lost its text: %r" % page.r_drive.get_subtitle())
-            if page.r_account.get_subtitle() != "A & B <ab>":
-                failures.append("the account row shows %r" % page.r_account.get_subtitle())
+            acct_sub = page.r_account.get_subtitle()
+            if "gdrive:<folder>" not in acct_sub:
+                failures.append("the account row lost Drive text: %r" % acct_sub)
+            if "A & B <ab>" not in acct_sub:
+                failures.append("the account row lost account name: %r" % acct_sub)
             picker = tcgui.FolderPicker(win, "dropbox:", lambda *_: None)
             picker.present(win)
             for _ in range(6):
@@ -1270,28 +1283,44 @@ class Probe(Adw.Application):
                 yield
             base = dict(win.status)
 
-            # 1. Persistent failure banner + PQ2 posture + stale/unverified escrow + local prune visibility
+            # 1. Persistent failure/drill/escrow/local banners + PQ2 idle summary + calendar failed-day styling
             win._on_status(True, json.dumps(dict(
                 base, last_failure="staged size 9999 MB exceeds MAX_MB 2000 MB",
                 last_failure_at="2026-12-01T03:00:00-07:00", crypto="hybrid",
+                drill_last="2026-12-01 FAILED",
                 escrow_confirmed=False, escrow_state="stale", local_kits=1)))
             check(win.fail_banner.get_revealed() and "MAX_MB" in win.fail_banner.get_title(),
                   "fail_banner did not show last_failure: %r" % win.fail_banner.get_title())
-            check(win.p_cipher.get_label() == "PQ2 HYBRID",
-                  "p_cipher was %r for hybrid" % win.p_cipher.get_label())
-            check(win.p_escrow.get_label() == "STALE",
-                  "main window p_escrow was %r for stale" % win.p_escrow.get_label())
-            check(win.btn_prune_local.get_visible(), "Prune button hidden with local_kits=1")
+            check(win.drill_banner.get_revealed(), "drill_banner hidden on FAILED drill")
+            check("PQ2 Hybrid" in win.operation_step.get_label(),
+                  "idle summary was %r for hybrid" % win.operation_step.get_label())
+            check(win.escrow_banner.get_revealed() and "stale" in win.escrow_banner.get_title(),
+                  "escrow_banner was %r for stale" % win.escrow_banner.get_title())
+            check(win.local_banner.get_revealed(), "local_banner hidden with local_kits=1")
 
             win._on_status(True, json.dumps(dict(
                 base, last_failure="", crypto="hybrid-mceliece",
+                drill_last="2026-12-01 PASSED",
                 escrow_confirmed=False, escrow_state="unknown", local_kits=0)))
             check(not win.fail_banner.get_revealed(), "fail_banner stayed after last_failure cleared")
-            check(win.p_cipher.get_label() == "DUAL-KEM PQ2",
-                  "p_cipher was %r for hybrid-mceliece" % win.p_cipher.get_label())
-            check(win.p_escrow.get_label() == "UNVERIFIED",
-                  "main window p_escrow was %r for unknown" % win.p_escrow.get_label())
-            check(not win.btn_prune_local.get_visible(), "Prune button visible with local_kits=0")
+            check(not win.drill_banner.get_revealed(), "drill_banner stayed after drill passed")
+            check("Dual-KEM PQ2" in win.operation_step.get_label(),
+                  "idle summary was %r for hybrid-mceliece" % win.operation_step.get_label())
+            check(win.escrow_banner.get_revealed() and "older version" in win.escrow_banner.get_title(),
+                  "escrow_banner was %r for unknown" % win.escrow_banner.get_title())
+            check(not win.local_banner.get_revealed(), "local_banner visible with local_kits=0")
+
+            win._on_status(True, json.dumps(dict(base, escrow_confirmed=True)))
+            check(not win.escrow_banner.get_revealed(), "escrow_banner stayed visible when confirmed")
+
+            # Calendar failed-only day renders .has-failure
+            from datetime import date
+            win._on_history(True, json.dumps([
+                {"when": "2026-07-26T03:00:00-06:00", "kind": "backup", "result": "fail", "reason": "timeout"}
+            ]))
+            fcell = win.calendar.cell_for_date(date(2026, 7, 26))
+            check(bool(fcell) and fcell["button"].has_css_class("has-failure"),
+                  "failed-only day 2026-07-26 missing .has-failure")
 
             # 2. Allow-list updates (older-kit --force, --to-root --yes, local prune, pin-signer)
             newest, older = win.kit_names[0], win.kit_names[-1]

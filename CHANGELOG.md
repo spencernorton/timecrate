@@ -4,6 +4,27 @@ All notable changes to Timecrate are documented here.
 
 ## Unreleased
 
+## 3.4.0 — 2026-12-01
+
+- **Interactive Backup Calendar main page (`timecrate-gui`).** Replaced the two non-actionable
+  read-only cards (`Status` and `Encryption and key safety`) on the main window with a monthly
+  Backup Calendar displaying desktop-accent-aligned colored blocks for every day with a successful
+  backup, multi-backup counters (`2×`), failed-day markers (`!`), today highlight, month stepping
+  (`< | Today | >`), hover tooltips, and click-to-filter restore controls synced to the Backups
+  list below.
+- **Actionable banners and cleaner main layout.** Health issues that require action (failed backup,
+  failed recovery drill, paused schedule, unpinned nightly account, unconfirmed/stale key escrow,
+  and stranded local copies) surface as persistent banners with direct one-click remediation and
+  stay completely hidden when healthy. Checks, recent runs, and the command log are consolidated
+  into compact collapsible drawers under `Recovery and Activity`, paired with a one-click Settings
+  button in the header bar.
+- **Streamlined 3-page Settings (`General`, `Destination`, `Security`).** Reduced Settings from four
+  crowded tabs to three focused pages without removing any capability: `General` pairs timers (with
+  live `Next:` run subtitles), pause, backup contents, and collapsible `Retention and safety rails`
+  and `Configuration files`; `Destination` consolidates folder, backup count, quota, account/token
+  status, connection actions, and second copy into five rows; `Security` places inline key, PQ2,
+  escrow, and recovery sheet controls directly alongside their status rows.
+
 ## 3.3.0 — 2026-12-01
 
 - **Post-quantum `TIMECRATE-PQ2` streaming authenticated envelope.** New hybrid kits (`TIMECRATE_CRYPTO=hybrid`,

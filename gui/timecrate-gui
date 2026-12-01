@@ -7,6 +7,7 @@ A front-end only. Every operation is carried out by the CLI, whose output is sho
 the activity log, and both read the same configuration. Nothing here can do anything the command
 line cannot, which is deliberate: a machine with no graphical session must lose no capability.
 """
+import calendar as pycal
 import json
 import os
 import re
@@ -14,7 +15,7 @@ import shlex
 import shutil
 import signal
 import tempfile
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 # The default GTK4 renderer crashes on some Nvidia + Wayland systems; GL works everywhere this runs.
 os.environ.setdefault("GSK_RENDERER", "gl")
@@ -23,7 +24,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 TC = shutil.which("timecrate") or "/usr/bin/timecrate"
 APP_ID = "dev.norvi.Timecrate"
@@ -82,6 +83,17 @@ PKEXEC_CANCELLED, PKEXEC_NOT_AUTHORISED = 126, 127
 # configuration are near-identical night to night, so a third is already a real event -- either
 # something large arrived in the include set, or something large fell out of it.
 KIT_DEVIATION = 0.33
+
+
+def _kit_datetime(filename):
+    """Parse a kit filename's timestamp as a local datetime, or None if not a kit."""
+    match = KIT_RE.search(filename or "")
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%Y-%m-%d_%H-%M-%S")
+    except ValueError:
+        return None
 
 
 def human_bytes(value):
@@ -363,70 +375,432 @@ class KitRow(ActionRow):
         self.restore_button.set_sensitive(not busy)
 
 
+class BackupCalendar(Gtk.Box):
+    """Monthly calendar showing accent-aligned colored blocks for days with successful backups.
+
+    Clicking a day selects it to filter the backups list below and offers a direct Restore action
+    for that day's newest archive. Built purely on stdlib `calendar` and `datetime.date`.
+    """
+
+    def __init__(self, on_select, on_restore):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.add_css_class("card")
+        self.add_css_class("calendar-card")
+        self._on_select = on_select
+        self._on_restore = on_restore
+        self._cal = pycal.Calendar(firstweekday=6)  # Sunday first
+        today = date.today()
+        self.year = today.year
+        self.month = today.month
+        self.selected_date = None
+        self.kits_by_day = {}      # date -> [(filename, size, dt), ...] newest first
+        self.failed_days = {}      # date -> [reason, ...]
+        self._latest_kit = None    # (filename, size, dt)
+        self._total_kits = 0
+        self._user_navigated = False
+        self._busy = False
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        self.month_label = Gtk.Label(xalign=0)
+        self.month_label.add_css_class("title-3")
+        self.summary_label = Gtk.Label(label="Loading backups…", xalign=0)
+        self.summary_label.add_css_class("dim-small")
+        self.summary_label.set_ellipsize(Pango.EllipsizeMode.END)
+        titles.append(self.month_label)
+        titles.append(self.summary_label)
+        header.append(titles)
+
+        controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8,
+                           valign=Gtk.Align.CENTER)
+        self.status_pill = Gtk.Label(label="…", valign=Gtk.Align.CENTER)
+        self.status_pill.add_css_class("pill")
+        self.status_pill.add_css_class("neutral")
+        controls.append(self.status_pill)
+
+        nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        nav.add_css_class("linked")
+        self.btn_prev = Gtk.Button(icon_name="go-previous-symbolic")
+        self.btn_prev.set_tooltip_text("Previous month")
+        self.btn_prev.update_property([Gtk.AccessibleProperty.LABEL], ["Previous month"])
+        self.btn_prev.connect("clicked", lambda *_: self.step_month(-1))
+        self.btn_today = Gtk.Button(label="Today")
+        self.btn_today.set_tooltip_text("Jump to current month")
+        self.btn_today.connect("clicked", lambda *_: self.go_today())
+        self.btn_next = Gtk.Button(icon_name="go-next-symbolic")
+        self.btn_next.set_tooltip_text("Next month")
+        self.btn_next.update_property([Gtk.AccessibleProperty.LABEL], ["Next month"])
+        self.btn_next.connect("clicked", lambda *_: self.step_month(1))
+        for btn in (self.btn_prev, self.btn_today, self.btn_next):
+            nav.append(btn)
+        controls.append(nav)
+        header.append(controls)
+        self.append(header)
+
+        # Fixed 6x7 day grid so stepping across months never shifts window height.
+        grid = Gtk.Grid(column_homogeneous=True, row_homogeneous=False,
+                        column_spacing=6, row_spacing=6)
+        for col, name in enumerate(("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")):
+            lbl = Gtk.Label(label=name, xalign=0.5)
+            lbl.add_css_class("cal-weekday")
+            grid.attach(lbl, col, 0, 1, 1)
+
+        self._cells = []
+        for idx in range(42):
+            btn = Gtk.Button()
+            btn.add_css_class("flat")
+            btn.add_css_class("cal-day")
+            btn.set_hexpand(True)
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0,
+                            halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+            num = Gtk.Label()
+            num.add_css_class("cal-day-num")
+            pip = Gtk.Label()
+            pip.add_css_class("cal-day-pip")
+            pip.set_visible(False)
+            inner.append(num)
+            inner.append(pip)
+            btn.set_child(inner)
+            cell = {"button": btn, "num": num, "pip": pip, "date": None}
+            btn.connect("clicked", lambda _b, c=cell: self._click_cell(c))
+            grid.attach(btn, idx % 7, 1 + (idx // 7), 1, 1)
+            self._cells.append(cell)
+        self.append(grid)
+
+        self.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10,
+                         valign=Gtk.Align.CENTER)
+
+        self.legend = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10,
+                              valign=Gtk.Align.CENTER)
+        ok_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5,
+                         valign=Gtk.Align.CENTER)
+        sw_ok = Gtk.Box(valign=Gtk.Align.CENTER)
+        sw_ok.add_css_class("cal-swatch")
+        sw_ok.add_css_class("backup")
+        ok_lbl = Gtk.Label(label="Backup")
+        ok_lbl.add_css_class("dim-small")
+        ok_box.append(sw_ok)
+        ok_box.append(ok_lbl)
+        self.legend.append(ok_box)
+
+        self.fail_legend = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5,
+                                   valign=Gtk.Align.CENTER)
+        sw_fail = Gtk.Box(valign=Gtk.Align.CENTER)
+        sw_fail.add_css_class("cal-swatch")
+        sw_fail.add_css_class("failed")
+        fail_lbl = Gtk.Label(label="Failed")
+        fail_lbl.add_css_class("dim-small")
+        self.fail_legend.append(sw_fail)
+        self.fail_legend.append(fail_lbl)
+        self.fail_legend.set_visible(False)
+        self.legend.append(self.fail_legend)
+        footer.append(self.legend)
+
+        self.footer_label = Gtk.Label(xalign=0, hexpand=True)
+        self.footer_label.add_css_class("dim-small")
+        self.footer_label.set_ellipsize(Pango.EllipsizeMode.END)
+        footer.append(self.footer_label)
+
+        self.btn_clear = Gtk.Button(label="Show All", valign=Gtk.Align.CENTER)
+        self.btn_clear.add_css_class("flat")
+        self.btn_clear.set_visible(False)
+        self.btn_clear.connect("clicked", lambda *_: self.clear_selection())
+        footer.append(self.btn_clear)
+
+        self.btn_restore_day = Gtk.Button(label="Restore…", valign=Gtk.Align.CENTER)
+        self.btn_restore_day.add_css_class("suggested-action")
+        self.btn_restore_day.set_visible(False)
+        self.btn_restore_day.connect("clicked", lambda *_: self._restore_selected())
+        footer.append(self.btn_restore_day)
+        self.append(footer)
+
+        self._render()
+
+    def set_kits(self, kits):
+        """Update backup days from oldest-first `[(filename, size), ...]` tuples."""
+        by_day = {}
+        latest = None
+        for filename, size in kits:
+            dt = _kit_datetime(filename)
+            if dt is None:
+                continue
+            d = dt.date()
+            by_day.setdefault(d, []).append((filename, size, dt))
+            if latest is None or dt > latest[2]:
+                latest = (filename, size, dt)
+        for day_kits in by_day.values():
+            day_kits.sort(key=lambda item: item[2], reverse=True)
+        self.kits_by_day = by_day
+        self._latest_kit = latest
+        self._total_kits = len(kits)
+        if not self._user_navigated and latest is not None:
+            today = date.today()
+            has_this_month = any(
+                d.year == today.year and d.month == today.month for d in by_day)
+            if not has_this_month:
+                self.year, self.month = latest[2].year, latest[2].month
+        self._render()
+
+    def set_failures(self, failed_days):
+        self.failed_days = dict(failed_days)
+        self._render()
+
+    def set_busy(self, busy):
+        self._busy = busy
+        self.btn_restore_day.set_sensitive(not busy)
+
+    def step_month(self, delta):
+        self._user_navigated = True
+        total = self.year * 12 + (self.month - 1) + delta
+        self.year, self.month = divmod(total, 12)
+        self.month += 1
+        self._render()
+
+    def go_today(self):
+        today = date.today()
+        self.year, self.month = today.year, today.month
+        self._user_navigated = True
+        changed = self.selected_date is not None
+        self.selected_date = None
+        self._render()
+        if changed:
+            self._on_select(None)
+
+    def clear_selection(self):
+        if self.selected_date is None:
+            return
+        self.selected_date = None
+        self._render()
+        self._on_select(None)
+
+    def select_date(self, day):
+        if day is not None and (day.year != self.year or day.month != self.month):
+            self.year, self.month = day.year, day.month
+            self._user_navigated = True
+        self.selected_date = None if self.selected_date == day else day
+        self._render()
+        self._on_select(self.selected_date)
+
+    def cell_for_date(self, day):
+        for cell in self._cells:
+            if cell["date"] == day:
+                return cell
+        return None
+
+    def _click_cell(self, cell):
+        day = cell["date"]
+        if day is None:
+            return
+        if day.year != self.year or day.month != self.month:
+            self.year, self.month = day.year, day.month
+            self._user_navigated = True
+            if day in self.kits_by_day or day in self.failed_days:
+                self.selected_date = day
+                self._render()
+                self._on_select(self.selected_date)
+            else:
+                self._render()
+            return
+        self.select_date(day)
+
+    def _restore_selected(self):
+        if self.selected_date is None:
+            return
+        day_kits = self.kits_by_day.get(self.selected_date) or []
+        if day_kits:
+            self._on_restore(day_kits[0][0])
+
+    def _render(self):
+        today = date.today()
+        month_name = date(self.year, self.month, 1).strftime("%B %Y")
+        self.month_label.set_label(month_name)
+
+        month_days = sum(
+            1 for d in self.kits_by_day if d.year == self.year and d.month == self.month)
+        if self._total_kits == 0:
+            self.summary_label.set_label("No backups on the remote yet")
+        elif month_days:
+            self.summary_label.set_label(
+                "%d day%s backed up in %s · %d total"
+                % (month_days, "" if month_days == 1 else "s",
+                   date(self.year, self.month, 1).strftime("%B"), self._total_kits))
+        else:
+            self.summary_label.set_label(
+                "No backups in %s · %d total"
+                % (date(self.year, self.month, 1).strftime("%B"), self._total_kits))
+
+        dates = [d for week in self._cal.monthdatescalendar(self.year, self.month) for d in week]
+        while len(dates) < 42:
+            dates.append(dates[-1] + timedelta(days=1))
+
+        for cell, day in zip(self._cells, dates):
+            cell["date"] = day
+            btn, num, pip = cell["button"], cell["num"], cell["pip"]
+            num.set_label(str(day.day))
+            in_month = day.month == self.month
+            day_kits = self.kits_by_day.get(day) or []
+            day_fails = self.failed_days.get(day) or []
+
+            for klass in ("other-month", "has-backup", "has-failure", "is-today", "is-selected"):
+                btn.remove_css_class(klass)
+            if not in_month:
+                btn.add_css_class("other-month")
+            if day_kits:
+                btn.add_css_class("has-backup")
+            elif day_fails:
+                btn.add_css_class("has-failure")
+            if day == today:
+                btn.add_css_class("is-today")
+            if day == self.selected_date:
+                btn.add_css_class("is-selected")
+
+            if len(day_kits) > 1:
+                pip.set_label("%d×" % len(day_kits))
+                pip.set_visible(True)
+            elif not day_kits and day_fails:
+                pip.set_label("!")
+                pip.set_visible(True)
+            else:
+                pip.set_label("")
+                pip.set_visible(False)
+
+            day_label = day.strftime("%b %-d, %Y")
+            if day_kits:
+                lines = [day_label]
+                for _fn, sz, dt in day_kits:
+                    lines.append("%s — %s" % (dt.strftime("%H:%M"),
+                                              human_bytes(sz) if sz else "size unknown"))
+                if day_fails:
+                    lines.append("%d failed attempt%s"
+                                 % (len(day_fails), "" if len(day_fails) == 1 else "s"))
+                btn.set_tooltip_text("\n".join(lines))
+                btn.update_property(
+                    [Gtk.AccessibleProperty.LABEL],
+                    ["%s — %d backup%s"
+                     % (day.strftime("%B %-d, %Y"), len(day_kits),
+                        "" if len(day_kits) == 1 else "s")])
+            elif day_fails:
+                btn.set_tooltip_text("%s\nBackup failed: %s" % (day_label, day_fails[0]))
+                btn.update_property([Gtk.AccessibleProperty.LABEL],
+                                    ["%s — backup failed" % day.strftime("%B %-d, %Y")])
+            else:
+                btn.set_tooltip_text("%s — No backup" % day_label)
+                btn.update_property([Gtk.AccessibleProperty.LABEL],
+                                    ["%s — no backup" % day.strftime("%B %-d, %Y")])
+
+        self.legend.set_visible(self.selected_date is None)
+        self.fail_legend.set_visible(bool(self.failed_days))
+
+        if self.selected_date is not None:
+            sel = self.selected_date
+            sel_kits = self.kits_by_day.get(sel) or []
+            sel_fails = self.failed_days.get(sel) or []
+            sel_str = sel.strftime("%b %-d, %Y")
+            if sel_kits:
+                if len(sel_kits) == 1:
+                    _fn, sz, dt = sel_kits[0]
+                    size_s = " (%s)" % human_bytes(sz) if sz else ""
+                    self.footer_label.set_label(
+                        "%s · %s%s" % (sel_str, dt.strftime("%H:%M"), size_s))
+                else:
+                    total_b = sum(int(sz) for _fn, sz, _dt in sel_kits if sz and sz.isdigit())
+                    size_s = " (%s)" % human_bytes(total_b) if total_b else ""
+                    self.footer_label.set_label(
+                        "%s · %d backups%s" % (sel_str, len(sel_kits), size_s))
+                self.btn_restore_day.set_visible(True)
+                self.btn_restore_day.set_sensitive(not self._busy)
+            elif sel_fails:
+                self.footer_label.set_label("%s · backup failed" % sel_str)
+                self.btn_restore_day.set_visible(False)
+            else:
+                self.footer_label.set_label("%s · no backup" % sel_str)
+                self.btn_restore_day.set_visible(False)
+            self.btn_clear.set_visible(True)
+        else:
+            self.btn_clear.set_visible(False)
+            self.btn_restore_day.set_visible(False)
+            if self._latest_kit is not None:
+                _fn, sz, dt = self._latest_kit
+                size_s = " (%s)" % human_bytes(sz) if sz else ""
+                self.footer_label.set_label(
+                    "Latest: %s%s" % (dt.strftime("%b %-d, %Y · %H:%M"), size_s))
+            else:
+                self.footer_label.set_label("Select a highlighted day to inspect or restore")
+
+
 class SettingsDialog(Adw.PreferencesDialog):
-    """Edits the per-user config file the engine already reads. No root, no separate store."""
+    """Streamlined 3-page settings dialog: General, Destination, and Security.
+
+    Edits the per-user config file the engine already reads. No root, no separate store.
+    """
 
     def __init__(self, window, status):
-        super().__init__(title="Timecrate Settings")
+        super().__init__(title="Settings")
         self.window = window
         self.rows = {}
         self._schedule_baseline = {}
         self._closed = False
 
-        self.remote_page = RemotePage(window)      # built first: the Backup page links to it
-
-        page = Adw.PreferencesPage(title="Backup", icon_name="drive-harddisk-symbolic")
+        # Page 1: General (Schedule, Backup contents, Advanced)
+        page = Adw.PreferencesPage(title="General", icon_name="emblem-system-symbolic")
         self.add(page)
 
-        # The destination is owned by the Remote page, and by ONLY that page. It used to be a text
-        # entry here as well, which meant two writers for one setting: this dialog saves every row
-        # on close from the values it read when it OPENED, so changing the folder on the Remote
-        # page and then closing the window wrote the old path straight back over it. The change
-        # appeared to work and then silently undid itself.
-        dest = Adw.PreferencesGroup(title="Destination")
-        page.add(dest)
-        where = ActionRow(title="Where backups go",
-                              subtitle=status.get("remote", "") or "not set")
-        where.set_subtitle_selectable(True)
-        go = Gtk.Button(label="Remote page", valign=Gtk.Align.CENTER)
-        go.connect("clicked", lambda *_: self.set_visible_page(self.remote_page))
-        where.add_suffix(go)
-        dest.add(where)
-        if status.get("remote2"):
-            mirror = ActionRow(title="Second remote", subtitle=status.get("remote2", ""))
-            mirror.set_subtitle_selectable(True)
-            dest.add(mirror)
+        sched = Adw.PreferencesGroup(
+            title="Schedule",
+            description="Automatic runs use systemd timers and apply when you close Settings.")
+        page.add(sched)
+        self.schedule_rows = {}
+        for unit, title, subtitle, choices in (
+            ("backup", "Automatic backup", "Scheduled encrypted backup uploaded off-site",
+             [("daily", "Daily"), ("*-*-* 03:00:00", "Daily at 03:00"),
+              ("weekly", "Weekly"), ("hourly", "Hourly"),
+              (TIME_CHOICE, "Daily at a time you choose")]),
+            ("drill", "Recovery drill",
+             "Proves the escrowed key still decrypts a real backup",
+             [("monthly", "Monthly"), ("weekly", "Weekly"), ("daily", "Daily")]),
+        ):
+            row = ComboRow(title=title, subtitle=subtitle)
+            model = Gtk.StringList()
+            model.append("Off")
+            for _value, label in choices:
+                model.append(label)
+            row.set_model(model)
+            row.set_selected(0)
+            sched.add(row)
+            self.schedule_rows[unit] = (row, choices)
+            if unit == "backup":
+                self.time_row = EntryRow(title="Time of day (HH:MM, 24-hour)")
+                self.time_row.set_text("03:00")
+                self.time_row.set_visible(False)
+                sched.add(self.time_row)
+                row.connect("notify::selected", lambda *_: self._sync_time_row())
 
-        keep = Adw.PreferencesGroup(
-            title="Retention",
-            description="Beyond the daily window, the first backup of each month and of each "
-                        "year survives. Applied to every remote.")
-        page.add(keep)
-        self.rows["TIMECRATE_KEEP"] = self._spin(keep, "Daily backups kept", status.get("keep", 14), 1, 365)
-        self.rows["TIMECRATE_KEEP_MONTHLY"] = self._spin(keep, "Monthly kept", status.get("keep_monthly", 12), 0, 120)
-        self.rows["TIMECRATE_KEEP_YEARLY"] = self._spin(keep, "Yearly kept", status.get("keep_yearly", 3), 0, 50)
+        paused = status.get("paused_until") or ""
+        self.pause_row = ComboRow(
+            title="Pause backups",
+            subtitle="Paused until %s" % paused[:19].replace("T", " ") if paused
+            else "Skips scheduled backups; recovery drills still run")
+        pause_model = Gtk.StringList()
+        pause_model.append("Not paused")
+        for _value, label in PAUSE_CHOICES:
+            pause_model.append(label)
+        if paused:      # the running pause is not one of the presets; show it rather than "Not paused"
+            pause_model.append("Paused until %s" % paused[:19].replace("T", " "))
+        self.pause_row.set_model(pause_model)
+        self.pause_row.set_selected(len(PAUSE_CHOICES) + 1 if paused else 0)
+        sched.add(self.pause_row)
+        self._pause_baseline = self.pause_row.get_selected()
 
-        rails = Adw.PreferencesGroup(
-            title="Safety rails",
-            description="A backup bigger than the cap means something was included by mistake; "
-                        "one smaller than the floor means the include list collapsed. Either "
-                        "refuses to upload rather than quietly replacing good backups with bad.")
-        page.add(rails)
-        self.rows["TIMECRATE_MIN_MB"] = self._spin(rails, "Refuse below (MB)", status.get("min_mb", 25), 0, 100000)
-        self.rows["TIMECRATE_MAX_MB"] = self._spin(rails, "Refuse above (MB)", status.get("max_mb", 2000), 1, 1000000)
-        self.rows["TIMECRATE_ZSTD_LEVEL"] = self._spin(
-            rails, "Compression level", status.get("zstd_level", 19), 1, 22,
-            "Higher is smaller and slower. 19 is a good default.")
+        # Hidden when healthy; revealed only if reading systemd timers fails.
+        self.schedule_note = ActionRow(title="Could not read schedule", subtitle="")
+        self.schedule_note.set_subtitle_selectable(True)
+        self.schedule_note.set_visible(False)
+        sched.add(self.schedule_note)
+        self._load_schedule()
 
-        contents = Adw.PreferencesGroup(
-            title="What gets backed up",
-            description="Edited as files, because a list of paths is a file and pretending "
-                        "otherwise helps nobody.")
+        contents = Adw.PreferencesGroup(title="Backup contents")
         page.add(contents)
-        # These used to be "open the file in your editor" buttons. The files are root-owned, this
-        # window is not root, so that produced a read-only buffer and an error on save — a button
-        # that could not do the thing it offered. They are edited here now, through the same
-        # privileged binary as everything else.
         for label, which, key in (("Included paths", "include", "include_file"),
                                   ("Excluded paths", "exclude", "exclude_file")):
             row = ActionRow(title=label, subtitle=status.get(key) or "")
@@ -437,24 +811,13 @@ class SettingsDialog(Adw.PreferencesDialog):
             row.add_suffix(btn)
             contents.add(row)
 
-        # The lists say what was asked for; this says what that actually means on THIS disk —
-        # including the paths neither list mentions, which are the ones that go missing quietly.
         cov = ActionRow(title="Coverage",
-                            subtitle="What is backed up, what is pruned, and what nothing covers")
+                        subtitle="See what is backed up, excluded, or uncovered")
         cov_btn = Gtk.Button(label="Show…", valign=Gtk.Align.CENTER)
         cov_btn.connect("clicked", lambda *_: CoverageDialog(window).present(window))
         cov.add_suffix(cov_btn)
         contents.add(cov)
 
-        # The kit carries a repository's working tree but not its .git, so a commit that exists
-        # only locally is the one thing a "successful" backup silently does not save. The engine
-        # warns per repository at backup time; until now the list it warns about could only be
-        # set by hand-editing a config file.
-        self.rows["TIMECRATE_GIT_WATCH"] = self._entry(
-            contents, "Watch for unpushed commits", status.get("git_watch", ""),
-            "Space-separated repository paths. Before each backup the engine warns, by name, "
-            "about any that have commits you have not pushed — the kit backs up the working "
-            "tree, not .git.")
         caches = SwitchRow(
             title="Skip cache directories",
             subtitle="Ignore folders marked with a CACHEDIR.TAG file")
@@ -462,103 +825,80 @@ class SettingsDialog(Adw.PreferencesDialog):
         contents.add(caches)
         self.rows["TIMECRATE_EXCLUDE_CACHES"] = caches
 
+        advanced = Adw.PreferencesGroup(title="Advanced")
+        page.add(advanced)
+
+        self.retention_expander = ExpanderRow(title="Retention and safety rails")
+        advanced.add(self.retention_expander)
+        self.rows["TIMECRATE_KEEP"] = self._spin(
+            self.retention_expander, "Daily backups kept", status.get("keep", 14), 1, 365)
+        self.rows["TIMECRATE_KEEP_MONTHLY"] = self._spin(
+            self.retention_expander, "Monthly kept", status.get("keep_monthly", 12), 0, 120)
+        self.rows["TIMECRATE_KEEP_YEARLY"] = self._spin(
+            self.retention_expander, "Yearly kept", status.get("keep_yearly", 3), 0, 50)
+        self.rows["TIMECRATE_MIN_MB"] = self._spin(
+            self.retention_expander, "Refuse below (MB)", status.get("min_mb", 25), 0, 100000)
+        self.rows["TIMECRATE_MAX_MB"] = self._spin(
+            self.retention_expander, "Refuse above (MB)", status.get("max_mb", 2000), 1, 1000000)
+        self.rows["TIMECRATE_ZSTD_LEVEL"] = self._spin(
+            self.retention_expander, "Compression level", status.get("zstd_level", 19), 1, 22,
+            "Higher is smaller and slower; 19 is a balanced default")
+        self.rows["TIMECRATE_GIT_WATCH"] = self._entry(
+            self.retention_expander, "Watch for unpushed commits", status.get("git_watch", ""),
+            "Space-separated repository paths. Warns before backup if any have unpushed commits "
+            "— the kit backs up working trees, not .git.")
+        for key in ("TIMECRATE_KEEP", "TIMECRATE_KEEP_MONTHLY", "TIMECRATE_KEEP_YEARLY",
+                    "TIMECRATE_MIN_MB", "TIMECRATE_MAX_MB", "TIMECRATE_ZSTD_LEVEL"):
+            self.rows[key].connect("notify::value", lambda *_: self._sync_retention_summary())
+        self._sync_retention_summary()
+
+        self.alert_row = ActionRow(title="Failure alerts", subtitle="…")
+        self.alert_row.set_subtitle_selectable(True)
+        test = Gtk.Button(label="Test", valign=Gtk.Align.CENTER)
+        test.set_tooltip_text("Send a test alert down the configured failure notification path")
+        test.connect("clicked", lambda *_: self._test_alert())
+        self.alert_row.add_suffix(test)
+        advanced.add(self.alert_row)
+        self._load_alerts()
+
+        sources = status.get("conf_sources") or []
+        self.config_expander = ExpanderRow(
+            title="Configuration files",
+            subtitle=sources[-1] if sources else "Built-in defaults only")
+        active_row = ActionRow(
+            title="Active files",
+            subtitle="\n".join(sources) if sources
+            else "None — running on built-in defaults.")
+        active_row.set_subtitle_selectable(True)
+        self.config_expander.add_row(active_row)
+        written_row = ActionRow(
+            title="User overrides",
+            subtitle="%s (overrides /etc; run timecrate config to inspect)" % user_config_path())
+        written_row.set_subtitle_selectable(True)
+        self.config_expander.add_row(written_row)
+        advanced.add(self.config_expander)
+
+        # Page 2: Destination
+        self.remote_page = RemotePage(window)
         self.add(self.remote_page)
 
+        # Page 3: Security
         self.keys_page = KeysPage(window)
         self.add(self.keys_page)
 
-        sched = Adw.PreferencesPage(title="Schedule", icon_name="alarm-symbolic")
-        self.add(sched)
-        group = Adw.PreferencesGroup(
-            title="Automatic runs",
-            description="These are systemd timers, so changing them asks for administrator "
-                        "approval when you close this window.")
-        sched.add(group)
-        self.schedule_rows = {}
-        for unit, title, subtitle, choices in (
-            ("backup", "Back up", "How often a new encrypted archive is made and uploaded.",
-             [("daily", "Daily"), ("*-*-* 03:00:00", "Daily at 03:00"),
-              ("weekly", "Weekly"), ("hourly", "Hourly"),
-              (TIME_CHOICE, "Daily at a time you choose")]),
-            ("drill", "Recovery drill",
-             "Proves the escrowed key still decrypts a real archive. A backup that has never "
-             "been restored is a hypothesis.",
-             [("monthly", "Monthly"), ("weekly", "Weekly"), ("daily", "Daily")]),
-        ):
-            row = ComboRow(title=title, subtitle=subtitle)
-            model = Gtk.StringList()
-            model.append("Off")
-            for _value, label in choices:
-                model.append(label)
-            row.set_model(model)
-            row.set_selected(0)
-            group.add(row)
-            self.schedule_rows[unit] = (row, choices)
-            if unit == "backup":
-                self.time_row = EntryRow(title="Time of day (HH:MM, 24-hour)")
-                self.time_row.set_text("03:00")
-                self.time_row.set_visible(False)
-                group.add(self.time_row)
-                row.connect("notify::selected", lambda *_: self._sync_time_row())
-
-        self.schedule_note = ActionRow(title="Reading the current schedule…", subtitle="")
-        self.schedule_note.set_subtitle_selectable(True)
-        group.add(self.schedule_note)
-        self._load_schedule()
-
-        pause = Adw.PreferencesGroup(
-            title="Pause",
-            description="Skips scheduled backups until the time is up; the recovery drill still "
-                        "runs. Applied when you close this window, with administrator approval.")
-        sched.add(pause)
-        paused = status.get("paused_until") or ""
-        self.pause_row = ComboRow(
-            title="Pause scheduled backups",
-            subtitle="Paused until %s" % paused[:19].replace("T", " ") if paused
-            else "Not paused")
-        pause_model = Gtk.StringList()
-        pause_model.append("Not paused")
-        for _value, label in PAUSE_CHOICES:
-            pause_model.append(label)
-        if paused:      # the running pause is not one of the presets; show it rather than "Not paused"
-            pause_model.append("Paused until %s" % paused[:19].replace("T", " "))
-        self.pause_row.set_model(pause_model)
-        self.pause_row.set_selected(len(PAUSE_CHOICES) + 1 if paused else 0)
-        pause.add(self.pause_row)
-        self._pause_baseline = self.pause_row.get_selected()
-
-        alerts = Adw.PreferencesGroup(
-            title="If something goes wrong",
-            description="A failed backup or drill sends a message. An alert path that is only "
-                        "ever exercised by a real failure is one nobody knows is broken.")
-        sched.add(alerts)
-        self.alert_row = ActionRow(title="Failure alerts", subtitle="…")
-        self.alert_row.set_subtitle_selectable(True)
-        test = Gtk.Button(label="Send a test", valign=Gtk.Align.CENTER)
-        test.connect("clicked", lambda *_: self._test_alert())
-        self.alert_row.add_suffix(test)
-        alerts.add(self.alert_row)
-        self._load_alerts()
-
-        about = Adw.PreferencesGroup(title="Configuration files")
-        sched.add(about)
-        sources = status.get("conf_sources") or []
-        row = ActionRow(
-            title="In effect",
-            subtitle="\n".join(sources) if sources
-            else "None — the tool is running entirely on its built-in defaults.")
-        row.set_subtitle_selectable(True)
-        about.add(row)
-        written = ActionRow(
-            title="Changes here are written to",
-            subtitle="%s\nIt overrides the system file. Run timecrate config to see what wins."
-                     % user_config_path())
-        written.set_subtitle_selectable(True)
-        about.add(written)
-
-        # what the rows held when this window opened; only differences are written back
+        # Baseline values when opened; only differences are written back on close.
         self._baseline = self._read_rows()
         self.connect("closed", self._on_closed)
+
+    def _sync_retention_summary(self):
+        self.retention_expander.set_subtitle(
+            "%d daily · %d monthly · %d yearly · %d–%d MB · zstd %d"
+            % (int(self.rows["TIMECRATE_KEEP"].get_value()),
+               int(self.rows["TIMECRATE_KEEP_MONTHLY"].get_value()),
+               int(self.rows["TIMECRATE_KEEP_YEARLY"].get_value()),
+               int(self.rows["TIMECRATE_MIN_MB"].get_value()),
+               int(self.rows["TIMECRATE_MAX_MB"].get_value()),
+               int(self.rows["TIMECRATE_ZSTD_LEVEL"].get_value())))
 
     def _on_closed(self, *_args):
         self._closed = True
@@ -578,16 +918,14 @@ class SettingsDialog(Adw.PreferencesDialog):
             if not d.get("readable"):
                 # the command may be set in a root-only file, so an unprivileged read cannot tell
                 self.alert_row.set_subtitle(
-                    "cannot tell from here — it may be set in %s, which only root can read"
+                    "cannot tell from here — may be set in %s (root-only)"
                     % (d.get("secrets_file") or "the secrets file"))
             elif d.get("configured") is True:
-                # what a FAILURE runs, which is the thing worth showing
                 self.alert_row.set_subtitle(
-                    "configured — a failure runs %s (%s)"
+                    "configured — runs %s (%s)"
                     % (d.get("command") or "?", d.get("severity") or "?"))
             else:
-                self.alert_row.set_subtitle(
-                    "journal only — a failure is written to the system journal and sent nowhere else")
+                self.alert_row.set_subtitle("journal only — no external failure alert configured")
 
         run_async([TC, "alerts", "--json"], done, parsed=True)
 
@@ -604,15 +942,15 @@ class SettingsDialog(Adw.PreferencesDialog):
             ["alerts", "test"], on_finished=self._load_alerts) if r == "send" else None)
         dialog.present(self)
 
-    def _entry(self, group, title, value, tooltip):
+    def _entry(self, container, title, value, tooltip):
         row = EntryRow(title=title)
         row.set_text(str(value or ""))
         if tooltip:
             row.set_tooltip_text(tooltip)
-        group.add(row)
+        (container.add_row if isinstance(container, Adw.ExpanderRow) else container.add)(row)
         return row
 
-    def _spin(self, group, title, value, low, high, subtitle=None):
+    def _spin(self, container, title, value, low, high, subtitle=None):
         row = Adw.SpinRow.new_with_range(low, high, 1)
         row.set_title(title)
         if subtitle:
@@ -621,7 +959,7 @@ class SettingsDialog(Adw.PreferencesDialog):
             row.set_value(float(value))
         except (TypeError, ValueError):
             pass
-        group.add(row)
+        (container.add_row if isinstance(container, Adw.ExpanderRow) else container.add)(row)
         return row
 
     def _load_schedule(self):
@@ -632,9 +970,9 @@ class SettingsDialog(Adw.PreferencesDialog):
                 self.schedule_note.set_title("Could not read the current schedule")
                 self.schedule_note.set_subtitle(
                     out.strip().splitlines()[-1] if out.strip() else "")
+                self.schedule_note.set_visible(True)
                 return
-            self.schedule_note.set_title("Currently")
-            self.schedule_note.set_subtitle(out.strip())
+            self.schedule_note.set_visible(False)
             # `schedule` prints: "  <unit> <enabled|disabled> <OnCalendar…> next: <when>"
             for line in out.splitlines():
                 parts = line.split()
@@ -643,7 +981,11 @@ class SettingsDialog(Adw.PreferencesDialog):
                 row, choices = self.schedule_rows[parts[0]]
                 if parts[1] != "enabled":
                     row.set_selected(0)
+                    row.set_subtitle("Disabled")
                     continue
+                after_next = line.split("next:", 1)[1].strip() if "next:" in line else ""
+                if after_next:
+                    row.set_subtitle("Next: %s" % after_next)
                 calendar = " ".join(parts[2:]).split("next:")[0].strip()
                 for i, (value, _label) in enumerate(choices):
                     if value != TIME_CHOICE and same_calendar(value, calendar):
@@ -656,11 +998,6 @@ class SettingsDialog(Adw.PreferencesDialog):
                         row.set_selected(
                             [v for v, _l in choices].index(TIME_CHOICE) + 1)
                         continue
-                    # Enabled on a calendar this window does not offer. Showing the first preset
-                    # here would state a schedule that is not the one running — `*-*-* 04:00:00`
-                    # displayed as "Daily" is the same misreporting this dialog exists to end.
-                    # Add the real value as its own option instead, so it is shown truthfully and
-                    # round-trips unchanged if the dialog is closed without touching it.
                     choices.append((calendar, "Custom — %s" % calendar))
                     row.get_model().append("Custom — %s" % calendar)
                     row.set_selected(len(choices))
@@ -1466,29 +1803,22 @@ class PathsEditor(Adw.Dialog):
 
 
 class RemotePage(Adw.PreferencesPage):
-    """Where the backups go: what it is, whether it works, and how to change it."""
+    """Where backups go: provider, folder, connection status, and optional second copy."""
 
     def __init__(self, window):
-        super().__init__(title="Remote", icon_name="folder-remote-symbolic")
+        super().__init__(title="Destination", icon_name="folder-remote-symbolic")
         self.window = window
         self.info = {}
 
         conn = Adw.PreferencesGroup(
-            title="Connection",
-            description="Backups are uploaded through rclone. Nothing here needs administrator "
-                        "rights, and the access token is never shown.")
+            title="Primary destination",
+            description="Uploads run through rclone without administrator rights. "
+                        "Access tokens are never shown.")
         self.add(conn)
-        self.r_path = self._row(conn, "Folder", "folder-remote-symbolic")
-        browse = Gtk.Button(label="Browse…", valign=Gtk.Align.CENTER)
-        browse.connect("clicked", lambda *_: self._browse())
-        self.r_path.add_suffix(browse)
-        self.r_account = self._row(conn, "Account", "avatar-default-symbolic")
-        self.r_token = self._row(conn, "Authorisation", "dialog-password-symbolic")
-        self.r_reach, self.p_reach = self._pill(conn, "Reachable", "network-transmit-receive-symbolic")
-        self.r_quota = self._row(conn, "Space", "drive-harddisk-symbolic")
+
         self.provider_row = ComboRow(
             title="Provider",
-            subtitle="Google Drive signs in with its own account, in its own rclone config")
+            subtitle="Cloud provider or local folder")
         provider_model = Gtk.StringList()
         provider_model.append("Google Drive")
         provider_model.append("Dropbox")
@@ -1498,12 +1828,42 @@ class RemotePage(Adw.PreferencesPage):
         self.provider_row.set_selected(0)
         self.provider_row.connect("notify::selected", lambda *_: self._provider_changed())
         conn.add(self.provider_row)
-        self.r_drive = self._row(conn, "Google Drive", "folder-remote-symbolic")
+
+        self.r_path = self._row(conn, "Folder", "folder-remote-symbolic")
+        self.p_reach = Gtk.Label(label="…", valign=Gtk.Align.CENTER)
+        self.p_reach.add_css_class("pill")
+        self.p_reach.add_css_class("neutral")
+        self.r_path.add_suffix(self.p_reach)
+        browse = Gtk.Button(label="Browse…", valign=Gtk.Align.CENTER)
+        browse.connect("clicked", lambda *_: self._browse())
+        self.r_path.add_suffix(browse)
+
+        self.r_account = self._row(conn, "Account", "avatar-default-symbolic")
+
+        self.row_connect = ActionRow(
+            title="Connect",
+            subtitle="Sign in to the provider and store the authorisation for rclone.")
+        self.row_connect.add_prefix(
+            Gtk.Image.new_from_icon_name("network-transmit-receive-symbolic"))
+        act_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
+                          valign=Gtk.Align.CENTER)
+        self.btn_connect = Gtk.Button(label="Connect…")
+        self.btn_connect.connect("clicked", lambda *_: self._connect())
+        self.btn_test = Gtk.Button(label="Test")
+        self.btn_test.set_tooltip_text("Verify that the folder can be listed and written to")
+        self.btn_test.connect("clicked", lambda *_: self._test())
+        self.btn_disconnect = Gtk.Button(label="Forget…")
+        self.btn_disconnect.set_tooltip_text(
+            "Stop using this remote on this machine without deleting your backups")
+        self.btn_disconnect.connect("clicked", lambda *_: self._disconnect())
+        for btn in (self.btn_connect, self.btn_test, self.btn_disconnect):
+            act_box.append(btn)
+        self.row_connect.add_suffix(act_box)
+        conn.add(self.row_connect)
 
         mirror = Adw.PreferencesGroup(
             title="Second copy",
-            description="Every backup is also copied to a second place, so losing one place does "
-                        "not lose them. The second copy is only as safe as where it is.")
+            description="Optional mirror copied alongside each backup.")
         self.add(mirror)
         self.mirror_row = ActionRow(title="Second copy", subtitle="…")
         self.mirror_row.set_subtitle_selectable(True)
@@ -1511,21 +1871,6 @@ class RemotePage(Adw.PreferencesPage):
         change.connect("clicked", lambda *_: self._change_mirror())
         self.mirror_row.add_suffix(change)
         mirror.add(self.mirror_row)
-
-        act = Adw.PreferencesGroup(title="Actions")
-        self.add(act)
-        self.btn_connect = self._action(
-            act, "Connect", "Sign in to the provider and store the authorisation for rclone. "
-            "Opens your browser.", "Connect…", self._connect)
-        self.row_connect = self.btn_connect.get_ancestor(Adw.ActionRow)
-        self.btn_test = self._action(
-            act, "Test this connection",
-            "Checks that the folder can be listed AND written to. A remote that lists but refuses "
-            "writes is a backup that fails at 03:00 rather than now.", "Test", self._test)
-        self.btn_disconnect = self._action(
-            act, "Forget this remote",
-            "Stops this machine using it. Your backups are not deleted, and access is not revoked "
-            "at the provider.", "Forget…", self._disconnect)
 
         self._render_mirror()
         self.reload()
@@ -1536,22 +1881,6 @@ class RemotePage(Adw.PreferencesPage):
         row.set_subtitle_selectable(True)
         group.add(row)
         return row
-
-    def _pill(self, group, title, icon):
-        row = self._row(group, title, icon)
-        pill = Gtk.Label(label="…", valign=Gtk.Align.CENTER)
-        pill.add_css_class("pill")
-        pill.add_css_class("neutral")
-        row.add_suffix(pill)
-        return row, pill
-
-    def _action(self, group, title, subtitle, label, fn):
-        row = ActionRow(title=title, subtitle=subtitle)
-        b = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
-        b.connect("clicked", lambda *_: fn())
-        row.add_suffix(b)
-        group.add(row)
-        return b
 
     def reload(self):
         def done(ok, out):
@@ -1570,52 +1899,51 @@ class RemotePage(Adw.PreferencesPage):
     def _render(self):
         d, w = self.info, self.window
         remote = d.get("remote") or ""
-        local = (d.get("type") or "") == "local"
+        rtype = (d.get("type") or "").lower()
+        local = rtype == "local"
+
+        # Folder row combines path, backup count, and remote quota in one crisp line.
         self.r_path.set_title("Folder on this computer" if local else "Folder")
-        self.r_path.set_subtitle(remote or "none — this machine is not pointed at a remote")
-        # A local folder has no account and no sign-in; showing those rows would be inventing state.
-        self.r_account.set_visible(not local)
-        self.r_token.set_visible(not local)
-        if d.get("configured"):
-            self.r_account.set_subtitle(d.get("account") or "%s (rclone remote \"%s\")"
-                                        % (d.get("type", ""), d.get("name", "")))
-            self.btn_connect.set_label("Re-authorise…")
-        else:
-            self.r_account.set_subtitle("no rclone remote called \"%s\" yet" % d.get("name", ""))
-            self.btn_connect.set_label("Connect…")
-        expiry = d.get("token_expiry") or ""
-        if d.get("has_token"):
-            self.r_token.set_subtitle(
-                ("signed in — the token renews itself; the current one expires %s" % expiry[:19])
-                if expiry else "signed in")
-        else:
-            self.r_token.set_subtitle("not signed in")
+        path_parts = [remote or "none — choose a folder or connect a provider"]
         if d.get("reachable"):
             kits = d.get("kits")
-            self.r_reach.set_subtitle("%s backup(s) at this folder" % kits if kits != "" else "yes")
+            if kits not in ("", None):
+                path_parts.append("%s backup%s" % (kits, "" if str(kits) == "1" else "s"))
             w._set_pill(self.p_reach, "OK", "success")
         else:
-            self.r_reach.set_subtitle("could not list it — use Test for the reason")
+            if remote:
+                path_parts.append("unreachable — click Test")
             w._set_pill(self.p_reach, "UNREACHABLE", "error")
         used, total = d.get("remote_quota_used", ""), d.get("remote_quota_total", "")
-        self.r_quota.set_subtitle("%s of %s used" % (human_bytes(used), human_bytes(total))
-                                  if total else "not reported by this provider")
-        if d.get("drive_signed_in"):
-            self.r_drive.set_subtitle("signed in as %s — backups can use %s:<folder>"
-                                      % (d.get("drive_account") or "your Google account",
-                                         d.get("drive_remote") or "gdrive"))
-        elif d.get("drive_configured"):
-            self.r_drive.set_subtitle("configured, but the token is not valid — sign in again")
+        if total:
+            path_parts.append("%s of %s used" % (human_bytes(used), human_bytes(total)))
+        self.r_path.set_subtitle(" · ".join(path_parts))
+
+        # A local folder has no account or token; hide the row rather than invent state.
+        self.r_account.set_visible(not local)
+        expiry = d.get("token_expiry") or ""
+        if d.get("configured"):
+            acct = d.get("account") or (
+                d.get("drive_account") if rtype == "drive" else ""
+            ) or '%s (rclone "%s")' % (d.get("type", ""), d.get("name", ""))
+            if d.get("has_token"):
+                tok = "signed in · renews %s" % expiry[:10] if expiry else "signed in"
+            else:
+                tok = "not signed in"
+            acct_text = "%s — %s" % (acct, tok)
         else:
-            self.r_drive.set_subtitle("not signed in — choose Google Drive, then Sign in")
+            acct_text = 'no rclone remote called "%s" yet' % d.get("name", "")
+        if rtype != "drive":
+            if d.get("drive_signed_in"):
+                acct_text += " · Google Drive ready (%s:<folder>)" % (
+                    d.get("drive_remote") or "gdrive")
+            elif d.get("drive_configured"):
+                acct_text += " · Google Drive token needs sign-in"
+        self.r_account.set_subtitle(acct_text)
+
         self.btn_test.set_sensitive(bool(remote))
         self.btn_disconnect.set_sensitive(bool(remote) and not local)
         self._render_mirror()
-        # the provider choice starts from the remote this machine actually uses, so the
-        # Connect button keeps describing THAT sign-in until the user picks another
-        # A remote that is neither is "another rclone remote". Shown as Dropbox, its button
-        # offered to re-authorise it -- with a Dropbox sign-in that would have replaced it.
-        rtype = (d.get("type") or "").lower()
         self.provider_row.set_selected(
             2 if local else 1 if rtype == "dropbox"
             else 0 if rtype == "drive" or not d.get("configured") else 3)
@@ -1697,12 +2025,11 @@ class RemotePage(Adw.PreferencesPage):
             self.btn_connect.set_label("Choose folder…" if kind == 2 else "Choose remote…")
             return
         self.row_connect.set_title("Connect")
-        self.row_connect.set_subtitle("Sign in to the provider and store the authorisation for "
-                                      "rclone. Opens your browser.")
+        self.row_connect.set_subtitle("Sign in via your browser to authorise rclone.")
         if kind == 0:      # Google Drive
             self.btn_connect.set_label(
-                "Re-authorise Google…" if self.info.get("drive_signed_in")
-                else "Sign in with Google…")
+                "Re-authorise…" if self.info.get("drive_signed_in")
+                else "Sign in…")
         else:                                          # Dropbox (the historical default)
             self.btn_connect.set_label("Re-authorise…" if self._on_dropbox() else "Connect…")
 
@@ -1796,93 +2123,79 @@ class RemotePage(Adw.PreferencesPage):
 
 
 class KeysPage(Adw.PreferencesPage):
-    """The key that decrypts the backups: what exists, whether it is here, whether it is escrowed.
+    """Encryption posture, keys, escrow status, and recovery sheet tools.
 
-    Nothing on this page goes through pkexec except escrow-confirm. The keyring belongs to the
-    configured user, so running these as root would put it in /root/.config, where the timers
-    would never look for it.
+    Nothing here goes through pkexec except confirming escrow and pinning the signing key.
     """
 
     def __init__(self, window):
-        super().__init__(title="Keys", icon_name="dialog-password-symbolic")
+        super().__init__(title="Security", icon_name="channel-secure-symbolic")
         self.window = window
         self.keys = {}
         self.pq = {}
 
-        ident = Adw.PreferencesGroup(
-            title="Identity",
-            description="The secret key is the only thing that can decrypt your backups, and it "
-                        "is deliberately not inside them. Lose it and they are lost with it.")
-        self.add(ident)
-        self.r_enc, self.p_enc = self._pill(ident, "Encryption key", "channel-secure-symbolic")
-        self.r_sign = self._row(ident, "Signing key", "emblem-ok-symbolic")
-        self.r_escrow, self.p_escrow = self._pill(ident, "Escrow", "security-high-symbolic")
-        self.r_pq, self.p_pq = self._pill(ident, "Post-quantum key", "channel-secure-symbolic")
-
         crypto = Adw.PreferencesGroup(
             title="Encryption",
-            description="Hybrid PQ2 wraps each new backup in a streaming AES-256-GCM post-quantum "
-                        "envelope (ML-KEM-1024 + hash-based SLH-DSA signatures, plus optional "
-                        "Classic McEliece defense-in-depth) around the signed GPG archive. "
-                        "Existing classic, PQ1, and PQ2 backups stay readable in every posture.")
+            description="PQ2 wraps each new archive in AES-256-GCM with ML-KEM-1024 and "
+                        "SLH-DSA signatures. Older archives stay readable in every mode.")
         self.add(crypto)
         self.crypto_row = ComboRow(
-            title="Encryption algorithm",
-            subtitle="Applies to new backups; change it any time")
+            title="Algorithm",
+            subtitle="Applies to new backups; change any time")
         crypto_model = Gtk.StringList()
-        crypto_model.append("Classic — RSA-4096 + AES-256")
-        crypto_model.append("Hybrid PQ2 — ML-KEM-1024 + SLH-DSA + AES-256-GCM")
-        crypto_model.append("Dual-KEM PQ2 — ML-KEM-1024 + Classic McEliece + SLH-DSA")
+        crypto_model.append("Classic")
+        crypto_model.append("Hybrid PQ2")
+        crypto_model.append("Dual-KEM PQ2")
         self.crypto_row.set_model(crypto_model)
         self.crypto_row.set_selected(0)
         self._crypto_guard = False
         self.crypto_row.connect("notify::selected", lambda *_: self._crypto_changed())
         crypto.add(self.crypto_row)
-        self.btn_pq = self._action(
-            crypto, "Post-quantum keys",
-            "Generate the ML-KEM-1024 encryption key and SLH-DSA signing key (and Classic "
-            "McEliece when available), then download a fresh recovery sheet.",
-            "Generate", self._pq_init)
-        self.btn_pq_import = self._action(
-            crypto, "Import a post-quantum key",
-            "Restore pq-secret.pem, mceliece-secret.pem, or pq-sign-public.pem from your escrow "
-            "so this machine can open or verify PQ2/PQ1 archives.",
-            "Import PQ…", self._pq_import)
 
-        act = Adw.PreferencesGroup(
-            title="Recovery",
-            description="Everything here works without administrator rights, except confirming "
-                        "the escrow and pinning the signing key for bare-metal restores.")
-        self.add(act)
-        self.btn_import = self._action(
-            act, "Import an escrowed key",
-            "Put an existing identity back on this machine. Shows you the fingerprint before it "
-            "trusts anything.", "Import…", self._import)
-        self.btn_verify = self._action(
-            act, "Check this machine can read the backups",
-            "Reads the newest archive on the remote and confirms it is encrypted to a key held "
-            "here. The recovery drill proves the escrowed copy works; this proves this one does.",
-            "Check", self._verify)
-        self.btn_export = self._action(
-            act, "Export the key for escrow",
-            "Write the secret key out so you can move it somewhere this machine is not. Refuses "
-            "any location that would end up inside a backup.", "Export…", self._export)
-        self.btn_sheet = self._action(
-            act, "Recovery sheet (TXT)", "A printable plain-text page with the keys (GPG and, "
-            "when present, post-quantum keys) and the steps to use them.",
-            "Write…", self._sheet)
-        self.btn_sheet_pdf = self._action(
-            act, "Recovery sheet (PDF)", "The same sheet as a printable PDF, for download and "
-            "storage with your other recovery documents.", "Write PDF…", self._sheet_pdf)
-        self.btn_confirm = self._action(
-            act, "Mark the key as escrowed",
-            "Records that a copy exists off this machine, and which keys it covers. Needs "
-            "administrator approval.", "Confirm", self._confirm_escrow)
-        self.btn_pin_signer = self._action(
-            act, "Pin signing key (root)",
-            "Stores the signing fingerprint in root-owned /etc/timecrate/signer.pin so "
-            "bare-metal restores over / verify signatures against a root-protected trust anchor.",
-            "Pin", self._pin_signer)
+        self.r_pq, self.p_pq = self._pill(crypto, "Post-quantum keys", "channel-secure-symbolic")
+        pq_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
+                          valign=Gtk.Align.CENTER)
+        self.btn_pq = Gtk.Button(label="Generate")
+        self.btn_pq.set_tooltip_text("Generate ML-KEM-1024, SLH-DSA, and optional Classic McEliece keys")
+        self.btn_pq.connect("clicked", lambda *_: self._pq_init())
+        self.btn_pq_import = Gtk.Button(label="Import…")
+        self.btn_pq_import.set_tooltip_text(
+            "Import pq-secret.pem, mceliece-secret.pem, or pq-sign-public.pem from escrow")
+        self.btn_pq_import.connect("clicked", lambda *_: self._pq_import())
+        pq_btns.append(self.btn_pq)
+        pq_btns.append(self.btn_pq_import)
+        self.r_pq.add_suffix(pq_btns)
+
+        ident = Adw.PreferencesGroup(
+            title="Keys and Escrow",
+            description="Secret keys stay off your backups — keep an escrowed copy off this machine.")
+        self.add(ident)
+        self.r_enc, self.p_enc = self._pill(ident, "Encryption key", "dialog-password-symbolic")
+        enc_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
+                           valign=Gtk.Align.CENTER)
+        self.btn_import = Gtk.Button(label="Import…")
+        self.btn_import.set_tooltip_text("Restore an existing escrowed GPG identity onto this machine")
+        self.btn_import.connect("clicked", lambda *_: self._import())
+        self.btn_export = Gtk.Button(label="Export…")
+        self.btn_export.set_tooltip_text("Write the secret key out to move off this machine")
+        self.btn_export.connect("clicked", lambda *_: self._export())
+        enc_btns.append(self.btn_import)
+        enc_btns.append(self.btn_export)
+        self.r_enc.add_suffix(enc_btns)
+
+        self.r_sign = self._row(ident, "Signing key", "emblem-ok-symbolic")
+        self.btn_pin_signer = Gtk.Button(label="Pin", valign=Gtk.Align.CENTER)
+        self.btn_pin_signer.set_tooltip_text(
+            "Pin the signing fingerprint in root-owned /etc/timecrate/signer.pin")
+        self.btn_pin_signer.connect("clicked", lambda *_: self._pin_signer())
+        self.r_sign.add_suffix(self.btn_pin_signer)
+
+        self.r_escrow, self.p_escrow = self._pill(ident, "Escrow", "security-high-symbolic")
+        self.btn_confirm = Gtk.Button(label="Confirm", valign=Gtk.Align.CENTER)
+        self.btn_confirm.set_tooltip_text(
+            "Record that an off-machine copy exists for the current key set")
+        self.btn_confirm.connect("clicked", lambda *_: self._confirm_escrow())
+        self.r_escrow.add_suffix(self.btn_confirm)
 
         # `harden` is reported here, deliberately not offered. It is the one irreversible act in
         # the tool, and its safety check is an interactive off-box comparison that a subprocess
@@ -1890,7 +2203,33 @@ class KeysPage(Adw.PreferencesPage):
         self.hint = ActionRow(title="", subtitle="")
         self.hint.set_subtitle_selectable(True)
         self.hint.set_visible(False)
-        act.add(self.hint)
+        ident.add(self.hint)
+
+        rec = Adw.PreferencesGroup(title="Recovery and Verification")
+        self.add(rec)
+        sheet_row = ActionRow(
+            title="Recovery sheet",
+            subtitle="Printable keys (GPG + PQ) and recovery steps for off-machine storage")
+        sheet_row.add_prefix(Gtk.Image.new_from_icon_name("document-save-symbolic"))
+        sheet_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
+                             valign=Gtk.Align.CENTER)
+        self.btn_sheet_pdf = Gtk.Button(label="PDF…")
+        self.btn_sheet_pdf.connect("clicked", lambda *_: self._sheet_pdf())
+        self.btn_sheet = Gtk.Button(label="TXT…")
+        self.btn_sheet.connect("clicked", lambda *_: self._sheet())
+        sheet_btns.append(self.btn_sheet_pdf)
+        sheet_btns.append(self.btn_sheet)
+        sheet_row.add_suffix(sheet_btns)
+        rec.add(sheet_row)
+
+        verify_row = ActionRow(
+            title="Check decryption key",
+            subtitle="Confirm this machine can read the newest archive on the remote")
+        verify_row.add_prefix(Gtk.Image.new_from_icon_name("emblem-default-symbolic"))
+        self.btn_verify = Gtk.Button(label="Check", valign=Gtk.Align.CENTER)
+        self.btn_verify.connect("clicked", lambda *_: self._verify())
+        verify_row.add_suffix(self.btn_verify)
+        rec.add(verify_row)
 
         self.reload()
 
@@ -1910,14 +2249,6 @@ class KeysPage(Adw.PreferencesPage):
         pill.add_css_class("neutral")
         row.add_suffix(pill)
         return row, pill
-
-    def _action(self, group, title, subtitle, label, fn):
-        row = ActionRow(title=title, subtitle=subtitle)
-        button = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
-        button.connect("clicked", lambda *_: fn())
-        row.add_suffix(button)
-        group.add(row)
-        return button
 
     # ---------- state ----------
 
@@ -2011,7 +2342,9 @@ class KeysPage(Adw.PreferencesPage):
             or (k.get("escrow_mceliece_fpr") and mcfpr and k.get("escrow_mceliece_fpr") != mcfpr)
         )
         if state == "confirmed" and not escrow_mismatch and k.get("escrow_fpr") == fpr:
-            self.r_escrow.set_subtitle("confirmed %s for this key" % (k.get("escrow_when") or ""))
+            when = (k.get("escrow_when") or "")[:10]
+            self.r_escrow.set_subtitle(
+                ("confirmed %s for this key" % when) if when else "confirmed for this key")
             w._set_pill(self.p_escrow, "CONFIRMED", "success")
         elif state == "confirmed":
             self.r_escrow.set_subtitle(
@@ -2246,7 +2579,7 @@ class KeysPage(Adw.PreferencesPage):
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Timecrate",
-                         default_width=860, default_height=880)
+                         default_width=820, default_height=880)
         self.busy = False
         self.current_kind = None
         self.keys = {}
@@ -2257,11 +2590,15 @@ class Window(Adw.ApplicationWindow):
         self.last_error = ""
         self.warnings = []
         self.kit_names = []
+        self._all_kits = []       # newest-first [(filename, size), ...]
+        self._kit_deviations = {}
         self.kit_rows = []
         self.status = {}
         self.staged_path = ""
         self.pending_privileged = []
         self._banner_handler = None
+        self._showing_idle_summary = True
+        self._idle_summary = "Choose an action. Privileged operations ask for administrator approval."
 
         self._install_css()
 
@@ -2279,8 +2616,7 @@ class Window(Adw.ApplicationWindow):
 
         menu = Gio.Menu()
         menu.append("Settings", "win.settings")
-        menu.append("Remote and folder", "win.remote")
-        menu.append("Keys and recovery", "win.keys")
+        menu.append("Backup Coverage", "win.coverage")
         menu.append("Refresh", "win.refresh")
         menu.append("Help and shortcuts", "win.help")
         menu.append("About Timecrate", "win.about")
@@ -2289,14 +2625,25 @@ class Window(Adw.ApplicationWindow):
         menu_button.update_property([Gtk.AccessibleProperty.LABEL], ["Main menu"])
         header.pack_end(menu_button)
 
+        self.settings_button = Gtk.Button(icon_name="preferences-system-symbolic")
+        self.settings_button.set_tooltip_text("Settings (Ctrl+,)")
+        self.settings_button.update_property([Gtk.AccessibleProperty.LABEL], ["Settings"])
+        self.settings_button.connect("clicked", lambda *_: self.open_settings())
+        header.pack_end(self.settings_button)
+
         self.header_spinner = Gtk.Spinner()
         header.pack_end(self.header_spinner)
         view.add_top_bar(header)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        # Persistent state, kept apart from `banner`, which every run and every error overwrites.
+        # Persistent actionable banners — hidden when healthy so the main page stays focused.
         self.fail_banner = Adw.Banner(use_markup=False, button_label="Open Journal")
         self.fail_banner.connect("button-clicked", lambda *_: self._open_full_log())
+        self.drill_banner = Adw.Banner(use_markup=False, button_label="Run Drill")
+        self.drill_banner.connect("button-clicked", lambda *_: self.confirm_run(
+            ["recovery-drill"], "Run a recovery drill?",
+            "Fetches a real archive from the remote and proves the escrowed key alone can "
+            "decrypt and authenticate it.", "Run Drill"))
         self.pause_banner = Adw.Banner(use_markup=False, button_label="Resume")
         self.pause_banner.connect("button-clicked",
                                   lambda *_: self.queue_privileged(["pause", "off"]))
@@ -2305,7 +2652,15 @@ class Window(Adw.ApplicationWindow):
                   "find the keys.", button_label="Use this account")
         self.pin_banner.connect("button-clicked", lambda *_: self.queue_privileged(
             ["config", "set-user", GLib.get_user_name()]))
-        for persistent in (self.fail_banner, self.pause_banner, self.pin_banner):
+        self.escrow_banner = Adw.Banner(use_markup=False, button_label="Open Security")
+        self.escrow_banner.connect("button-clicked", lambda *_: self.open_keys())
+        self.local_banner = Adw.Banner(use_markup=False, button_label="Prune…")
+        self.local_banner.connect("button-clicked", lambda *_: self.confirm_run(
+            ["local", "prune", "--yes"], "Remove stranded local archives?",
+            "Deletes local copies in staging only when a same-or-newer backup already exists on "
+            "the remote. Any unuploaded archive is kept.", "Remove"))
+        for persistent in (self.fail_banner, self.drill_banner, self.pause_banner,
+                           self.pin_banner, self.escrow_banner, self.local_banner):
             persistent.set_revealed(False)
             box.append(persistent)
         self.banner = Adw.Banner(use_markup=False)
@@ -2318,17 +2673,14 @@ class Window(Adw.ApplicationWindow):
         self.overlay.set_child(view)
         self.set_content(self.overlay)
 
-        # Order matters: the backup list used to sit under Status AND "Encryption and key
-        # safety", which put the thing people open this window to look at below the fold.
-        self._build_status(page)
+        self._build_calendar(page)
         self._build_actions(page)
         self._build_kits(page)
-        self._build_checks(page)
-        self._build_crypto(page)
-        self._build_log(page)
+        self._build_activity(page)
 
         for name, fn in (("settings", self.open_settings), ("refresh", self.refresh),
                          ("keys", self.open_keys), ("remote", self.open_remote),
+                         ("coverage", self.open_coverage),
                          ("help", self.open_help), ("about", self.open_about)):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", lambda *_a, f=fn: f())
@@ -2345,11 +2697,8 @@ class Window(Adw.ApplicationWindow):
 
     def _install_css(self):
         # The pill colours are per-scheme and the CSS is reloaded when the scheme changes, because
-        # GTK4 CSS has no prefers-color-scheme and one set of colours cannot serve both. The first
-        # version had only the light set: on a dark desktop the status pills measured 1.36–1.61:1,
-        # which is not "a bit low", it is invisible — the whole point of a pill being that you can
-        # read the state at a glance. Every value below is measured, not chosen by eye, and
-        # gui-smoke asserts the ratios so this cannot quietly regress.
+        # GTK4 CSS has no prefers-color-scheme and one set of colours cannot serve both. Every
+        # value below is measured against WCAG AA and asserted in tests/gui-smoke.sh.
         self._css_provider = Gtk.CssProvider()
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), self._css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -2359,8 +2708,6 @@ class Window(Adw.ApplicationWindow):
 
     def _apply_css(self):
         dark = Adw.StyleManager.get_default().get_dark()
-        # WCAG AA for normal text is 4.5:1. Measured against the resolved window background of
-        # each scheme; see PILL_CONTRAST in hardening/gui-smoke.sh for the assertion.
         pills = PILL_DARK if dark else PILL_LIGHT
         self.pill_palette = pills          # what was actually applied, for the contrast check
         css = ("""
@@ -2369,56 +2716,112 @@ class Window(Adw.ApplicationWindow):
         label.pill.warning { color: %(warning_fg)s; background: alpha(%(warning_bg)s, %(alpha)s); }
         label.pill.error   { color: %(error_fg)s;   background: alpha(%(error_bg)s, %(alpha)s); }
         label.pill.neutral { color: @window_fg_color; background: alpha(@window_fg_color, 0.10); }
-        .operation-box { padding: 12px; }
+        .operation-box { padding: 14px 16px; }
         .dim-small { opacity: 0.72; font-size: 0.92em; }
+        .calendar-card { padding: 16px 18px 14px 18px; }
+        .cal-weekday { font-size: 0.78em; font-weight: 700; opacity: 0.58; padding: 2px 0 4px 0; }
+        button.cal-day {
+            min-height: 40px;
+            min-width: 36px;
+            padding: 4px 2px;
+            border-radius: 10px;
+            border: 1.5px solid transparent;
+            background-color: alpha(@window_fg_color, 0.045);
+            color: @window_fg_color;
+            font-weight: 500;
+            transition: background-color 140ms ease, border-color 140ms ease;
+        }
+        button.cal-day:hover {
+            background-color: alpha(@window_fg_color, 0.10);
+        }
+        button.cal-day.other-month {
+            background-color: transparent;
+            color: alpha(@window_fg_color, 0.34);
+        }
+        button.cal-day.other-month:hover {
+            background-color: alpha(@window_fg_color, 0.06);
+        }
+        button.cal-day.has-backup {
+            background-color: @accent_bg_color;
+            color: @accent_fg_color;
+            font-weight: 700;
+            box-shadow: inset 0 1px 0 alpha(#ffffff, 0.18);
+        }
+        button.cal-day.has-backup:hover {
+            box-shadow: inset 0 0 0 999px alpha(@accent_fg_color, 0.12);
+        }
+        button.cal-day.other-month.has-backup {
+            background-color: alpha(@accent_bg_color, 0.28);
+            color: alpha(@window_fg_color, 0.72);
+            box-shadow: none;
+        }
+        button.cal-day.other-month.has-backup:hover {
+            background-color: alpha(@accent_bg_color, 0.38);
+        }
+        button.cal-day.has-failure {
+            background-color: alpha(%(error_bg)s, %(alpha)s);
+            color: %(error_fg)s;
+            border-color: alpha(%(error_bg)s, 0.45);
+            font-weight: 700;
+        }
+        button.cal-day.has-failure:hover {
+            background-color: alpha(%(error_bg)s, 0.28);
+        }
+        button.cal-day.is-today {
+            border-color: @accent_color;
+            font-weight: 700;
+        }
+        button.cal-day.is-today.has-backup {
+            border-color: @window_fg_color;
+            box-shadow: inset 0 0 0 2px @window_bg_color;
+        }
+        button.cal-day.other-month.is-today {
+            border-color: alpha(@accent_color, 0.55);
+            box-shadow: none;
+        }
+        button.cal-day.is-selected {
+            border-color: @window_fg_color;
+            box-shadow: 0 0 0 2px alpha(@window_fg_color, 0.24);
+        }
+        button.cal-day.is-selected.has-backup {
+            border-color: @window_fg_color;
+            box-shadow: inset 0 0 0 2px @window_bg_color, 0 0 0 2px alpha(@accent_bg_color, 0.45);
+        }
+        .cal-day-num { font-size: 0.94em; }
+        .cal-day-pip { font-size: 0.70em; font-weight: 700; opacity: 0.92; }
+        .cal-swatch { min-width: 11px; min-height: 11px; border-radius: 3px; }
+        .cal-swatch.backup { background-color: @accent_bg_color; }
+        .cal-swatch.failed {
+            background-color: alpha(%(error_bg)s, 0.30);
+            border: 1px solid %(error_fg)s;
+        }
         """ % pills).encode()
         self._css_provider.load_from_data(css)
 
-    def _build_status(self, page):
-        overview = Adw.PreferencesGroup(title="Status",
-                                        description="Read from timecrate status.")
-        page.add(overview)
-        self.r_last = self._row(overview, "Last backup", "document-save-symbolic")
-        self.r_cloud, self.p_cloud = self._pill_row(
-            overview, "Backups on the remote", "folder-remote-symbolic")
-        self.r_local = self._row(overview, "Local copies", "drive-harddisk-symbolic")
-        self.btn_prune_local = Gtk.Button(label="Prune…", valign=Gtk.Align.CENTER)
-        self.btn_prune_local.set_tooltip_text(
-            "Remove local archives that are already superseded on the remote")
-        self.btn_prune_local.connect("clicked", lambda *_: self.confirm_run(
-            ["local", "prune", "--yes"], "Remove stranded local archives?",
-            "Deletes local copies in staging only when a same-or-newer backup already exists on "
-            "the remote. Any unuploaded archive is kept.", "Remove"))
-        self.btn_prune_local.set_visible(False)
-        self.r_local.add_suffix(self.btn_prune_local)
-        self.r_conf = self._row(overview, "Configuration", "document-properties-symbolic")
-
-    def _build_crypto(self, page):
-        crypto = Adw.PreferencesGroup(title="Encryption and key safety")
-        page.add(crypto)
-        self.r_cipher, self.p_cipher = self._pill_row(
-            crypto, "Encryption", "channel-secure-symbolic")
-        self.r_key = self._row(crypto, "Key", "dialog-password-symbolic")
-        self.r_escrow, self.p_escrow = self._pill_row(crypto, "Key escrow", "security-high-symbolic")
-        self.r_drill, self.p_drill = self._pill_row(crypto, "Recovery drill", "emblem-ok-symbolic")
+    def _build_calendar(self, page):
+        group = Adw.PreferencesGroup()
+        page.add(group)
+        self.calendar = BackupCalendar(self._on_calendar_select, self.confirm_restore)
+        self.p_cloud = self.calendar.status_pill
+        group.add(self.calendar)
 
     def _build_actions(self, page):
-        group = Adw.PreferencesGroup(title="Run")
+        group = Adw.PreferencesGroup()
         page.add(group)
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         card.add_css_class("card")
         card.add_css_class("operation-box")
 
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.operation_spinner = Gtk.Spinner(valign=Gtk.Align.CENTER)
+        self.operation_spinner.set_visible(False)
         top.append(self.operation_spinner)
 
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
         self.operation_title = Gtk.Label(label="Ready", xalign=0)
         self.operation_title.add_css_class("heading")
-        self.operation_step = Gtk.Label(
-            label="Choose an action. Each one asks for administrator approval.", xalign=0)
+        self.operation_step = Gtk.Label(label=self._idle_summary, xalign=0)
         self.operation_step.add_css_class("dim-small")
         self.operation_step.set_wrap(True)
         text.append(self.operation_title)
@@ -2428,6 +2831,7 @@ class Window(Adw.ApplicationWindow):
 
         self.progress = Gtk.ProgressBar(show_text=False)
         self.progress.set_fraction(0.0)
+        self.progress.set_visible(False)
         card.append(self.progress)
 
         buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8,
@@ -2456,19 +2860,23 @@ class Window(Adw.ApplicationWindow):
         card.append(buttons)
         group.add(card)
 
-    KIT_GROUP_DESC = ("Newest first. Restoring fetches an archive, verifies its signature, "
-                      "then decrypts and extracts it into a staging folder — your running "
+    KIT_GROUP_DESC = ("Newest first. Restores extract into a staging folder — your running "
                       "system is not touched.")
 
     def _build_kits(self, page):
         self.kit_group = Adw.PreferencesGroup(
-            title="Backups on the remote", description=self.KIT_GROUP_DESC)
+            title="Backups", description=self.KIT_GROUP_DESC)
+        self.btn_show_all_kits = Gtk.Button(label="Show All", valign=Gtk.Align.CENTER)
+        self.btn_show_all_kits.add_css_class("flat")
+        self.btn_show_all_kits.set_visible(False)
+        self.btn_show_all_kits.connect("clicked", lambda *_: self.calendar.clear_selection())
+        self.kit_group.set_header_suffix(self.btn_show_all_kits)
         page.add(self.kit_group)
 
         self.kit_stack = Gtk.Stack(vexpand=False)
         self.kit_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self.kit_list.add_css_class("boxed-list")
-        scroll = Gtk.ScrolledWindow(min_content_height=220, max_content_height=320)
+        scroll = Gtk.ScrolledWindow(min_content_height=190, max_content_height=300)
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroll.set_child(self.kit_list)
         self.kit_stack.add_named(scroll, "list")
@@ -2478,6 +2886,12 @@ class Window(Adw.ApplicationWindow):
             description="Run a backup to create the first encrypted archive.",
             icon_name="folder-symbolic"), "empty")
 
+        self.kit_day_empty = Adw.StatusPage(
+            title="No backup on this day",
+            description="Select a highlighted day on the calendar or click Show All.",
+            icon_name="x-office-calendar-symbolic")
+        self.kit_stack.add_named(self.kit_day_empty, "day-empty")
+
         self.kit_error = Adw.StatusPage(title="Could not read the remote", description="",
                                         icon_name="dialog-warning-symbolic")
         self.kit_stack.add_named(self.kit_error, "error")
@@ -2486,8 +2900,6 @@ class Window(Adw.ApplicationWindow):
     def _open_full_log(self):
         # A terminal, not a pane in this window: it is a pager over a journal that can be long,
         # and the terminal already does paging, searching and following properly.
-        # NOT --no-pager: journalctl would print and exit, and the terminal would close before
-        # anyone read it. The pager is the whole reason for opening a terminal.
         jcmd = ["journalctl", "-u", "timecrate-backup.service",
                 "-u", "timecrate-drill.service", "-n", "500", "-e"]
         for argv in (["ptyxis", "--"] + jcmd,
@@ -2511,6 +2923,26 @@ class Window(Adw.ApplicationWindow):
             runs = json.loads(out)
         except ValueError:
             return
+
+        failed_days = {}
+        for run in runs:
+            if run.get("kind") == "backup" and run.get("result") != "ok":
+                when_raw = run.get("when") or ""
+                day = None
+                if when_raw:
+                    try:
+                        dt = datetime.fromisoformat(when_raw.replace("Z", "+00:00"))
+                        day = dt.astimezone().date() if dt.tzinfo else dt.date()
+                    except ValueError:
+                        try:
+                            day = date.fromisoformat(when_raw[:10])
+                        except ValueError:
+                            day = None
+                if day is not None:
+                    failed_days.setdefault(day, []).append(
+                        run.get("reason") or "failed — check journal")
+        self.calendar.set_failures(failed_days)
+
         if not runs:
             row = ActionRow(title="Nothing recorded yet")
             self.history_expander.add_row(row)
@@ -2521,8 +2953,6 @@ class Window(Adw.ApplicationWindow):
             if run.get("kind") == "drill":
                 result = run.get("result", "?")
                 row = ActionRow(title="Recovery drill — %s" % result, subtitle=when)
-                # by result, not unconditionally: a FAILED drill wearing a success icon is the
-                # green-light-that-lies this window keeps having to be talked out of
                 row.add_prefix(Gtk.Image.new_from_icon_name(
                     "emblem-ok-symbolic" if result == "PASSED" else "dialog-warning-symbolic"))
             elif run.get("result") != "ok":
@@ -2530,8 +2960,6 @@ class Window(Adw.ApplicationWindow):
                 row = ActionRow(title="Backup failed — %s" % reason, subtitle=when)
                 row.add_prefix(Gtk.Image.new_from_icon_name("dialog-warning-symbolic"))
             else:
-                # size and duration are absent on anything written before 1.9.0: say so rather
-                # than render a confident 0 B
                 size = human_bytes(run.get("bytes", ""))
                 secs = run.get("seconds") or ""
                 detail = "%s%s" % (size if run.get("bytes") else "size not recorded",
@@ -2541,7 +2969,7 @@ class Window(Adw.ApplicationWindow):
             self.history_expander.add_row(row)
             self.history_rows.append(row)
 
-    def _check_row(self, group, title, subtitle, label, fn, destructive=False):
+    def _check_row(self, container, title, subtitle, label, fn, destructive=False):
         row = ActionRow(title=title, subtitle=subtitle)
         row.set_subtitle_lines(0)
         button = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
@@ -2549,61 +2977,45 @@ class Window(Adw.ApplicationWindow):
             button.add_css_class("destructive-action")
         button.connect("clicked", lambda *_: fn())
         row.add_suffix(button)
-        group.add(row)
+        (container.add_row if isinstance(container, Adw.ExpanderRow) else container.add)(row)
         return button
 
-    def _build_checks(self, page):
-        # Everything here was already in the CLI and reachable from nowhere else. The window is
-        # allowed to offer less than the command line, never more -- so these are the same
-        # commands, not new capability.
-        group = Adw.PreferencesGroup(
-            title="Checks and recovery",
-            description="Proving the backups are readable, and the two ways of getting a machine "
-                        "back that do not go through the normal restore.")
+    def _build_activity(self, page):
+        group = Adw.PreferencesGroup(title="Recovery and Activity")
         page.add(group)
 
+        self.checks_expander = ExpanderRow(
+            title="Checks and recovery",
+            subtitle="Verify archives, bare-metal restore, and break-glass")
         self.btn_verify_newest = self._check_row(
-            group, "Verify the newest backup",
-            "Fetches it and checks the signature, the decryption and the archive itself. "
-            "Needs no administrator approval.", "Verify", self.verify_newest)
+            self.checks_expander, "Verify the newest backup",
+            "Fetches and checks the signature, decryption, and archive without root.",
+            "Verify", self.verify_newest)
         self.btn_verify_all = self._check_row(
-            group, "Verify every backup",
-            "The same check against every archive on the remote, one at a time. Downloads each "
-            "one, so it takes a while and reports how many of how many passed.",
+            self.checks_expander, "Verify every backup",
+            "Downloads and checks every archive on the remote one at a time.",
             "Verify All", self.verify_all)
         self.btn_to_root = self._check_row(
-            group, "Restore over this system",
-            "Bare-metal recovery: extracts the newest backup straight over / as root, "
-            "overwriting what is there now. Asks you to type a confirmation.",
+            self.checks_expander, "Restore over this system",
+            "Bare-metal recovery: extracts the newest backup over / as root. Requires confirmation.",
             "Restore to /…", self.confirm_restore_to_root, destructive=True)
         self.btn_break_glass = self._check_row(
-            group, "Break-glass recovery",
-            "Recover from a kit you already have on disk, and print the raw gpg and tar commands "
-            "that do it — the path that works when this tool does not.",
+            self.checks_expander, "Break-glass recovery",
+            "Recover from a local kit file and print raw gpg and tar commands.",
             "Break Glass…", self.choose_break_glass)
+        group.add(self.checks_expander)
 
-    def _build_log(self, page):
-        group = Adw.PreferencesGroup(title="Activity")
-        page.add(group)
-
-        # What this machine has actually been doing. The engine has recorded size and duration
-        # since 1.9.0 and nothing ever showed it, so "is it still running, and is it still the
-        # same size" was a question you could only answer by reading a log file as root.
         self.history_expander = ExpanderRow(
             title="Recent runs", subtitle="Backups and drills, newest first")
         self.history_rows = []
         group.add(self.history_expander)
 
-        full = ActionRow(
-            title="Full log",
-            subtitle="Everything the scheduled runs have written, from the system journal")
-        open_full = Gtk.Button(label="Open", valign=Gtk.Align.CENTER)
-        open_full.connect("clicked", lambda *_: self._open_full_log())
-        full.add_suffix(open_full)
-        group.add(full)
-
-        self.log_expander = ExpanderRow(title="Log",
-                                            subtitle="Output from the command-line tool")
+        self.log_expander = ExpanderRow(
+            title="Command log", subtitle="CLI output and system journal")
+        open_journal = Gtk.Button(label="Journal", valign=Gtk.Align.CENTER)
+        open_journal.set_tooltip_text("Open scheduled run logs in a terminal pager")
+        open_journal.connect("clicked", lambda *_: self._open_full_log())
+        self.log_expander.add_suffix(open_journal)
         self.logview = Gtk.TextView(
             editable=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR,
             top_margin=6, left_margin=6, right_margin=6, bottom_margin=6)
@@ -2612,20 +3024,6 @@ class Window(Adw.ApplicationWindow):
         scroller.add_css_class("card")
         self.log_expander.add_row(scroller)
         group.add(self.log_expander)
-
-    def _row(self, group, title, icon):
-        row = ActionRow(title=title, subtitle="…")
-        row.add_prefix(Gtk.Image.new_from_icon_name(icon))
-        group.add(row)
-        return row
-
-    def _pill_row(self, group, title, icon):
-        row = self._row(group, title, icon)
-        pill = Gtk.Label(label="…", valign=Gtk.Align.CENTER)
-        pill.add_css_class("pill")
-        pill.add_css_class("neutral")
-        row.add_suffix(pill)
-        return row, pill
 
     def _set_pill(self, pill, text, state):
         for klass in ("success", "warning", "error", "neutral"):
@@ -2664,14 +3062,12 @@ class Window(Adw.ApplicationWindow):
         # One dialog, deliberately, rather than a Gtk.ShortcutsWindow plus a separate help viewer.
         # There are two accelerators, and a Help entry that needs a documentation browser
         # installed is a Help entry that does nothing on the rescue box where it matters most.
-        # What someone opens Help for in a backup tool is "how do I get my machine back", so
-        # that is what it answers, and it names files that ship in the package.
         dialog = Adw.AlertDialog(
             heading="Help",
             body="<b>Getting a machine back</b>\n"
-                 "The key is what matters — without it nothing here can be read. Keys and "
-                 "recovery ▸ Import lets a rebuilt machine take back its identity from the "
-                 "escrowed key, and Verify proves this machine can read the backups.\n\n"
+                 "The key is what matters — without it nothing here can be read. Settings ▸ "
+                 "Security ▸ Import lets a rebuilt machine take back its identity from the "
+                 "escrowed key, and Check proves this machine can read the backups.\n\n"
                  "<b>If this application will not run</b>\n"
                  "Recovery deliberately needs nothing but <tt>gpg</tt>, <tt>zstd</tt> and "
                  "<tt>tar</tt>. <tt>timecrate break-glass &lt;kit&gt;</tt> prints those raw "
@@ -2714,6 +3110,9 @@ class Window(Adw.ApplicationWindow):
         dialog = SettingsDialog(self, self.status)
         dialog.set_visible_page(dialog.keys_page)
         dialog.present(self)
+
+    def open_coverage(self):
+        CoverageDialog(self).present(self)
 
     def queue_privileged(self, args, on_finished=None):
         """Run a privileged command, or queue it if one is already running."""
@@ -2779,10 +3178,15 @@ class Window(Adw.ApplicationWindow):
         self.busy = on
         for button in (self.btn_backup, self.btn_preview, self.btn_drill, self.refresh_button,
                        self.btn_verify_newest, self.btn_verify_all, self.btn_to_root,
-                       self.btn_break_glass, self.btn_prune_local):
+                       self.btn_break_glass):
             button.set_sensitive(not on)
+        for banner in (self.drill_banner, self.pause_banner, self.pin_banner, self.local_banner):
+            banner.set_sensitive(not on)
+        self.calendar.set_busy(on)
         self.btn_cancel.set_visible(on)
         self.btn_cancel.set_sensitive(on)
+        self.operation_spinner.set_visible(on)
+        self.progress.set_visible(on)
         for row in self.kit_rows:
             row.set_busy(on)
         (self.header_spinner.start if on else self.header_spinner.stop)()
@@ -2805,6 +3209,7 @@ class Window(Adw.ApplicationWindow):
                 pass
 
     def _set_operation(self, title, step, fraction=None):
+        self._showing_idle_summary = False
         self.operation_title.set_label(title)
         self.operation_step.set_label(step)
         if fraction is not None:
@@ -3251,15 +3656,9 @@ class Window(Adw.ApplicationWindow):
 
     def _on_status(self, ok, out):
         if not ok:
-            # the engine says why (a settings file an earlier release left closed to this
-            # account, say); whether it is installed is the question only when it said nothing
             detail = self._clean(out.strip().splitlines()[-1]) if out.strip() else ""
             self.report(detail or "Cannot read status from %s. Is Timecrate installed?" % TC)
-            for row in (self.r_last, self.r_cloud, self.r_local, self.r_conf,
-                        self.r_cipher, self.r_key, self.r_escrow, self.r_drill):
-                row.set_subtitle("unknown")
-            for pill in (self.p_cloud, self.p_cipher, self.p_escrow, self.p_drill):
-                self._set_pill(pill, "UNKNOWN", "neutral")
+            self._set_pill(self.p_cloud, "UNKNOWN", "neutral")
             return
         try:
             data = json.loads(out)
@@ -3269,8 +3668,7 @@ class Window(Adw.ApplicationWindow):
             return
 
         self.status = data
-        # Persistent banners: a failed last backup, a pause, or an unpinned nightly account must
-        # stay visible above everything else instead of hiding behind an old green timestamp.
+        # Persistent actionable banners: surface issues only when action is needed.
         lfail = data.get("last_failure") or ""
         lfail_at = (data.get("last_failure_at") or "")[:19].replace("T", " ")
         if lfail:
@@ -3278,18 +3676,41 @@ class Window(Adw.ApplicationWindow):
             self.fail_banner.set_title("Last backup failed%s: %s" % (when_s, lfail))
         self.fail_banner.set_revealed(bool(lfail))
 
+        drill_last = data.get("drill_last") or ""
+        if "FAILED" in drill_last:
+            self.drill_banner.set_title("Last recovery drill failed (%s)." % drill_last)
+        self.drill_banner.set_revealed("FAILED" in drill_last)
+
         paused = data.get("paused_until") or ""
         self.pause_banner.set_title("Scheduled backups are paused until %s. Nothing runs on its "
                                     "own until then." % paused[:19].replace("T", " "))
         self.pause_banner.set_revealed(bool(paused))
         self.pin_banner.set_revealed(data.get("user_pinned", True) is False)
-        self.r_last.set_subtitle(self._last_backup_text(data.get("last_backup") or ""))
+
+        esc_state = data.get("escrow_state") or ""
+        if data.get("escrow_confirmed"):
+            self.escrow_banner.set_revealed(False)
+        else:
+            if esc_state == "stale":
+                self.escrow_banner.set_title(
+                    "Key escrow record is stale — export a fresh recovery sheet and re-confirm.")
+            elif esc_state == "unknown":
+                self.escrow_banner.set_title(
+                    "Key escrow was confirmed by an older version — re-confirm for the current key.")
+            else:
+                self.escrow_banner.set_title(
+                    "Key escrow is not confirmed — losing this key makes backups unreadable.")
+            self.escrow_banner.set_revealed(True)
+
+        local = data.get("local_kits", 0)
+        if local:
+            self.local_banner.set_title(
+                "%d local archive%s kept in %s — expected only after a failed upload."
+                % (local, "" if local == 1 else "s",
+                   data.get("staging") or "the staging folder"))
+        self.local_banner.set_revealed(bool(local))
 
         count = data.get("cloud_kits", "")
-        self.r_cloud.set_subtitle(data.get("remote") or "no remote configured")
-        # "" means the remote could not be read; "0" means it answered and holds nothing. Neither
-        # is success, and collapsing the two into a green "0 KITS" is exactly how an unreachable
-        # remote once looked healthy.
         if count == "":
             self._set_pill(self.p_cloud, "UNREADABLE", "error")
         elif str(count) == "0":
@@ -3298,98 +3719,54 @@ class Window(Adw.ApplicationWindow):
             self._set_pill(self.p_cloud,
                            "%s KIT%s" % (count, "" if str(count) == "1" else "S"), "success")
 
-        # Space, stated only as far as it was actually measured: "" is not-measured, and saying
-        # "0 B" or "0% used" for a remote nobody could reach is the same lie the kit count used
-        # to tell.
         extra = []
         if data.get("cloud_bytes") not in ("", None):
-            extra.append("These backups total %s." % human_bytes(data.get("cloud_bytes")))
+            extra.append("Total %s." % human_bytes(data.get("cloud_bytes")))
         if data.get("remote_quota_total") not in ("", None):
-            extra.append("The remote holds %s of %s."
+            extra.append("Remote uses %s of %s."
                          % (human_bytes(data.get("remote_quota_used")),
                             human_bytes(data.get("remote_quota_total"))))
         self.kit_group.set_description(" ".join([self.KIT_GROUP_DESC] + extra))
 
-        local = data.get("local_kits", 0)
-        self.r_local.set_subtitle(
-            "none kept here — the archive is pruned after a verified upload" if not local
-            else "%d kept in %s — expected only if an upload failed"
-                 % (local, data.get("staging") or "the staging folder"))
-        self.btn_prune_local.set_visible(bool(local))
-
-        sources = data.get("conf_sources") or []
-        self.r_conf.set_subtitle(", ".join(sources) if sources
-                                 else "built-in defaults only — nothing is configured")
-
-        crypto_mode = data.get("crypto") or "classic"
-        if crypto_mode == "hybrid-mceliece":
-            self.r_cipher.set_subtitle(
-                "PQ2 Dual-KEM — ML-KEM-1024 + Classic McEliece + SLH-DSA + AES-256-GCM")
-            self._set_pill(self.p_cipher, "DUAL-KEM PQ2", "success")
-        elif crypto_mode == "hybrid":
-            self.r_cipher.set_subtitle("PQ2 Hybrid — ML-KEM-1024 + SLH-DSA + AES-256-GCM")
-            self._set_pill(self.p_cipher, "PQ2 HYBRID", "success")
-        elif crypto_mode == "hybrid-pq1":
-            self.r_cipher.set_subtitle("PQ1 Legacy Hybrid — ML-KEM-1024 + RSA-4096 + AES-256")
-            self._set_pill(self.p_cipher, "PQ1 LEGACY", "warning")
-        else:
-            self.r_cipher.set_subtitle(data.get("cipher") or "not reported")
-            self._set_pill(self.p_cipher, "CLASSIC", "neutral")
-
-        fpr = data.get("key_fpr") or ""
-        pq_fpr = data.get("pq_fpr") or ""
-        key_text = "%s — %s" % (
-            data.get("keytype") or "not reported",
-            (fpr[:24] + "…") if len(fpr) > 24 else (fpr or "fingerprint missing"))
-        if pq_fpr:
-            key_text += " · PQ %s…" % pq_fpr[:12]
-        self.r_key.set_subtitle(key_text)
-
-        # Only claim what was actually proven. This used to assert a specific three-way escrow
-        # on the strength of any drill passing — including one that read the key off the very
-        # machine whose loss the escrow exists to survive.
-        esc_state = data.get("escrow_state") or ""
-        if data.get("escrow_confirmed"):
-            self.r_escrow.set_subtitle("Marked as escrowed for this key. Check that your "
-                                       "off-machine copies are still where you think they are.")
-            self._set_pill(self.p_escrow, "CONFIRMED", "success")
-        elif esc_state == "stale":
-            self.r_escrow.set_subtitle("Escrow record is for a different key. Export a fresh "
-                                       "recovery sheet and re-confirm in Keys.")
-            self._set_pill(self.p_escrow, "STALE", "error")
-        elif esc_state == "unknown":
-            self.r_escrow.set_subtitle("Confirmed by an older version that did not record which "
-                                       "key or when. Re-confirm in Keys.")
-            self._set_pill(self.p_escrow, "UNVERIFIED", "warning")
-        else:
-            self.r_escrow.set_subtitle("Not confirmed. If this key is lost the backups cannot be "
-                                       "read by anyone, including you.")
-            self._set_pill(self.p_escrow, "ACTION NEEDED", "warning")
-
-        drill_last = data.get("drill_last") or ""
-        self.r_drill.set_subtitle(("last: %s   " % drill_last if drill_last else "")
-                                  + "next: %s" % (data.get("drill_next") or "not scheduled"))
+        # Concise idle summary inside the Run card (replaces non-actionable read-only cards).
+        crypto_labels = {
+            "hybrid-mceliece": "Dual-KEM PQ2",
+            "hybrid": "PQ2 Hybrid",
+            "hybrid-pq1": "PQ1 Legacy",
+            "classic": "Classic",
+        }
+        parts = [data.get("remote") or "No remote configured"]
+        parts.append(crypto_labels.get(data.get("crypto") or "classic", "Classic"))
         if "PASSED" in drill_last:
-            self._set_pill(self.p_drill, "PASSED", "success")
+            parts.append("Drill passed")
         elif "FAILED" in drill_last:
-            self._set_pill(self.p_drill, "FAILED", "error")
+            parts.append("Drill failed")
         else:
-            self._set_pill(self.p_drill, "NEVER RUN", "warning")
+            parts.append("Drill never run")
+        self._idle_summary = " · ".join(parts)
+        if self._showing_idle_summary and not self.busy:
+            self.operation_step.set_label(self._idle_summary)
+
+    def _on_calendar_select(self, _selected_date):
+        self._render_kits()
 
     def _on_kits(self, ok, out):
         self._clear_kits()
         if not ok:
             self.kit_names = []
+            self._all_kits = []
+            self._kit_deviations = {}
+            self.calendar.set_kits([])
             detail = self._clean(out.strip().splitlines()[-1]) if out.strip() else ""
             self.kit_error.set_description(
-                GLib.markup_escape_text(detail) + "\n\nNothing can be restored from here until this is fixed. "
-                         "Check the remote with timecrate config.")
+                GLib.markup_escape_text(detail)
+                + "\n\nNothing can be restored from here until this is fixed. "
+                  "Check the remote with timecrate config.")
             self.kit_stack.set_visible_child_name("error")
             return
 
         # `list --long` is "<bytes>\t<modtime>\t<name>", oldest first. Anything that does not
-        # split into three is treated as a bare name so a future column cannot empty this list --
-        # nothing to restore is the one thing this window must never say by accident.
+        # split into three is treated as a bare name so a future column cannot empty this list.
         kits = []
         for line in out.splitlines():
             if not line.strip():
@@ -3401,12 +3778,9 @@ class Window(Adw.ApplicationWindow):
                 kits.append((line.strip(), ""))
 
         self.kit_names = list(reversed([name for name, _ in kits]))
-        if not self.kit_names:
-            self.kit_stack.set_visible_child_name("empty")
-            return
+        self._all_kits = list(reversed(kits))
 
-        # deviation is measured against the chronologically PREVIOUS kit, so it is computed on
-        # the oldest-first list and read back as the newest-first rows are built
+        # Deviation is measured against the chronologically PREVIOUS kit across the full series.
         deviations = {}
         for index, (name, size) in enumerate(kits):
             if index == 0 or not size.isdigit():
@@ -3414,11 +3788,42 @@ class Window(Adw.ApplicationWindow):
             prev = kits[index - 1][1]
             if prev.isdigit() and int(prev) > 0:
                 deviations[name] = (int(size) - int(prev)) / int(prev)
+        self._kit_deviations = deviations
 
-        sizes = dict(kits)
-        for filename in self.kit_names:
+        self.calendar.set_kits(kits)
+        self._render_kits()
+
+    def _render_kits(self):
+        self._clear_kits()
+        sel = self.calendar.selected_date
+        if sel is not None:
+            self.kit_group.set_title("Backups on %s" % sel.strftime("%b %-d, %Y"))
+            self.btn_show_all_kits.set_visible(True)
+        else:
+            self.kit_group.set_title("Backups")
+            self.btn_show_all_kits.set_visible(False)
+
+        if not self._all_kits:
+            if self.kit_stack.get_visible_child_name() != "error":
+                self.kit_stack.set_visible_child_name("empty")
+            return
+
+        visible = []
+        for filename, size in self._all_kits:
+            if sel is not None:
+                dt = _kit_datetime(filename)
+                if dt is None or dt.date() != sel:
+                    continue
+            visible.append((filename, size))
+
+        if not visible and sel is not None:
+            self.kit_day_empty.set_title("No backup on %s" % sel.strftime("%b %-d, %Y"))
+            self.kit_stack.set_visible_child_name("day-empty")
+            return
+
+        for filename, size in visible:
             row = KitRow(filename, self._kit_display(filename), self.confirm_restore,
-                         size=sizes.get(filename, ""), deviation=deviations.get(filename))
+                         size=size, deviation=self._kit_deviations.get(filename))
             row.set_busy(self.busy)
             self.kit_rows.append(row)
             self.kit_list.append(row)
