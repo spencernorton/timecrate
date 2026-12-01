@@ -1393,7 +1393,7 @@ echo "== T32: restore --to-root actually extracts over / (and a forged kit does 
 #    /tmp/forged.tar.zst.gpg holds a member called `evil` at the archive root, so a successful
 #    extraction to / would leave /evil behind. Its absence is the proof.
 rm -f /evil
-if "$TC" restore --local /tmp/forged.tar.zst.gpg --to-root --force >/tmp/t32a.out 2>&1; then
+if "$TC" restore --local /tmp/forged.tar.zst.gpg --to-root --yes --force >/tmp/t32a.out 2>&1; then
   no "FORGED kit was extracted OVER / (the audit's original P1, live)"
 else
   grep -q 'NO signature' /tmp/t32a.out \
@@ -1404,14 +1404,21 @@ fi
   && ok "and it wrote NOTHING to / (no /evil)" \
   || { no "the forged kit landed a file at / despite the refusal"; rm -f /evil; }
 
-# b) a genuine kit really does extract over /, with the content it carried
+# b) a genuine kit really does extract over /, with the content it carried (and refuses without --yes non-interactively)
 mkdir -p /tmp/tm-rootmark && echo "proof-of-root-restore" > /tmp/tm-rootmark/proof
 printf 'tmp/tm-rootmark\n' > /tmp/inc32; printf '.git\n' > /tmp/exc32
 if TIMECRATE_INCLUDE=/tmp/inc32 TIMECRATE_EXCLUDE=/tmp/exc32 TIMECRATE_STAGING=/tmp/tm32 \
      "$TC" backup --no-upload --force >/tmp/t32b.out 2>&1; then
   kit32="$(ls /tmp/tm32/timecrate-*.tar.zst.gpg 2>/dev/null | head -1)"
   rm -rf /tmp/tm-rootmark          # the thing a bare-metal restore has to bring back
-  if [ -n "$kit32" ] && "$TC" restore --local "$kit32" --to-root --force >/tmp/t32c.out 2>&1; then
+  if [ -n "$kit32" ] && "$TC" restore --local "$kit32" --to-root --force </dev/null >/tmp/t32ny.out 2>&1; then
+    no "restore --to-root ran non-interactively WITHOUT --yes"
+  else
+    [ ! -e /tmp/tm-rootmark/proof ] \
+      && ok "restore --to-root refuses non-interactively without --yes" \
+      || no "restore --to-root extracted without --yes"
+  fi
+  if [ -n "$kit32" ] && "$TC" restore --local "$kit32" --to-root --yes --force >/tmp/t32c.out 2>&1; then
     [ "$(cat /tmp/tm-rootmark/proof 2>/dev/null)" = "proof-of-root-restore" ] \
       && ok "restore --to-root put the file back at its real path under /" \
       || no "--to-root reported success but the file is not at /tmp/tm-rootmark/proof"
@@ -2644,7 +2651,7 @@ else no "restore of an old kit failed: $(tail -2 /tmp/t60/r2.out)"; fi
 rm -rf /tmp/tm/staging/restored-*
 # e) --to-root on an old kit puts the files back and keeps its manifests off /
 rm -rf /tmp/t60/src.saved; cp -a /tmp/t60/src /tmp/t60/src.saved; rm -rf /tmp/t60/src
-if "$TC" restore 2026-09-29_03-00-00 --to-root --force >/tmp/t60/r3.out 2>&1; then
+if "$TC" restore 2026-09-29_03-00-00 --to-root --yes --force >/tmp/t60/r3.out 2>&1; then
   diff -r /tmp/t60/src.saved /tmp/t60/src >/dev/null && ok "restore --to-root of an old kit puts its files back" \
     || no "--to-root of an old kit did not restore the files"
   [ ! -e /TIMEMACHINE-MANIFESTS ] && ok "and an old kit's manifests are kept off /" \
@@ -2957,28 +2964,31 @@ mkdir -p /tmp/tm/staging-pq
 if TIMECRATE_CRYPTO=hybrid TIMECRATE_STAGING=/tmp/tm/staging-pq TIMECRATE_INCLUDE=/tmp/inc.small TIMECRATE_EXCLUDE=/tmp/exc.small \
      "$TC" backup --no-upload --force >/tmp/t65.out 2>&1; then
   pkit="$(ls /tmp/tm/staging-pq/timecrate-*.tar.zst.gpg 2>/dev/null | head -1)"
-  head -n1 "$pkit" 2>/dev/null | grep -q '^TIMECRATE-PQ1 ML-KEM-1024 ' \
-    && ok "hybrid kit carries the PQ envelope header" || no "hybrid kit has no PQ header: $(head -c 40 "$pkit" 2>/dev/null)"
+  head -n1 "$pkit" 2>/dev/null | grep -q '^TIMECRATE-PQ2 ' \
+    && ok "hybrid kit carries the TIMECRATE-PQ2 AEAD envelope header" || no "hybrid kit has no PQ2 header: $(head -c 60 "$pkit" 2>/dev/null)"
+  head -n1 "$pkit" 2>/dev/null | grep -q 'SLH-DSA' \
+    && ok "PQ2 hybrid kit carries a hash-based SLH-DSA outer signature" || no "PQ2 header lacks SLH-DSA signature"
   grep -q '"crypto":"hybrid"' /tmp/tm/staging-pq/timecrate-*.meta.json 2>/dev/null \
     && ok "kit meta records crypto=hybrid" || no "kit meta does not record crypto=hybrid"
   "$TC" verify "$pkit" >/tmp/t65v.out 2>&1 && grep -q 'VERIFY OK' /tmp/t65v.out \
-    && ok "hybrid kit verifies (PQ unwrap + signature)" || no "hybrid verify failed: $(tail -2 /tmp/t65v.out)"
+    && ok "hybrid kit verifies (PQ2 SLH-DSA + AEAD unwrap + GPG signature)" || no "hybrid verify failed: $(tail -2 /tmp/t65v.out)"
   if TIMECRATE_STAGING=/tmp/tm/staging-pq "$TC" restore --local "$pkit" >/tmp/t65r.out 2>&1; then
     ext="$(find /tmp/tm/staging-pq -path '*extracted/tmp/tiny/f' 2>/dev/null | head -1)"
     [ -n "$ext" ] && [ "$(cat "$ext")" = hello ] \
       && ok "hybrid kit restores content intact" || no "hybrid restore lost the payload"
   else no "hybrid restore failed: $(tail -2 /tmp/t65r.out)"; fi
-  # The quarterly guest must recover hybrid kits with only staged escrow material.
+  # The quarterly guest must recover PQ2 hybrid kits with only staged escrow material.
   mkdir -p "$IN64"
   cp "$TIMECRATE_CONF/timecrate-secret.asc" "$IN64/escrow-key.asc"
   cp "$TIMECRATE_CONF/timecrate-signing-public.asc" "$IN64/signing-pub.asc"
   cp "$TIMECRATE_CONF/pq-secret.pem" "$IN64/pq-secret.pem"
+  [ -f "$TIMECRATE_CONF/pq-sign-public.pem" ] && cp "$TIMECRATE_CONF/pq-sign-public.pem" "$IN64/pq-sign-public.pem"
   stage64 "$pkit"
   out65guest="$(bash "$RIV" 2>&1)"
   printf '%s' "$out65guest" | grep -q '\[PASS\] kit decrypted, signed by' \
     && printf '%s' "$out65guest" | grep -q '\[PASS\] extracted (.*TIMECRATE-MANIFESTS)' \
-    && ok "quarterly guest unwraps and authenticates hybrid kits" \
-    || no "quarterly guest failed hybrid recovery: $(printf '%s' "$out65guest" | grep -E 'FAIL|S4' | head -3)"
+    && ok "quarterly guest unwraps and authenticates PQ2 hybrid kits" \
+    || no "quarterly guest failed PQ2 hybrid recovery: $(printf '%s' "$out65guest" | grep -E 'FAIL|S4' | head -3)"
   stage64 "$pkit"; rm -f "$IN64/pq-secret.pem"
   out65missing="$(bash "$RIV" 2>&1)"
   printf '%s' "$out65missing" | grep -q '\[FAIL\] PQ envelope recovery failed' \
@@ -3006,12 +3016,32 @@ if TIMECRATE_CRYPTO=hybrid TIMECRATE_STAGING=/tmp/tm/staging-pq TIMECRATE_INCLUD
     ok "PQ secret reinstalled from escrow (pq import) opens the hybrid kit"
   else no "pq import round-trip failed: $(tail -1 /tmp/t65i.out) $(tail -1 /tmp/t65iv.out)"; fi
 else no "hybrid backup failed: $(tail -3 /tmp/t65.out)"; fi
+# legacy PQ1 backward compatibility: kits created in TIMECRATE-PQ1 remain readable everywhere
+mkdir -p /tmp/tm/staging-pq1
+if TIMECRATE_CRYPTO=hybrid-pq1 TIMECRATE_STAGING=/tmp/tm/staging-pq1 TIMECRATE_INCLUDE=/tmp/inc.small TIMECRATE_EXCLUDE=/tmp/exc.small \
+     "$TC" backup --no-upload --force >/tmp/t65pq1.out 2>&1; then
+  pq1kit="$(ls /tmp/tm/staging-pq1/timecrate-*.tar.zst.gpg 2>/dev/null | head -1)"
+  head -n1 "$pq1kit" 2>/dev/null | grep -q '^TIMECRATE-PQ1 ML-KEM-1024 ' \
+    && ok "legacy hybrid-pq1 emits TIMECRATE-PQ1 envelope" || no "hybrid-pq1 header mismatch"
+  "$TC" verify "$pq1kit" >/tmp/t65pq1v.out 2>&1 && grep -q 'VERIFY OK' /tmp/t65pq1v.out \
+    && ok "legacy PQ1 kit still verifies under v3.3.0" || no "legacy PQ1 verify failed: $(tail -2 /tmp/t65pq1v.out)"
+  mkdir -p "$IN64"
+  cp "$TIMECRATE_CONF/timecrate-secret.asc" "$IN64/escrow-key.asc"
+  cp "$TIMECRATE_CONF/timecrate-signing-public.asc" "$IN64/signing-pub.asc"
+  cp "$TIMECRATE_CONF/pq-secret.pem" "$IN64/pq-secret.pem"
+  stage64 "$pq1kit"
+  out65pq1g="$(bash "$RIV" 2>&1)"
+  printf '%s' "$out65pq1g" | grep -q '\[PASS\] kit decrypted, signed by' \
+    && ok "quarterly guest remains backward-compatible with legacy PQ1 kits" \
+    || no "quarterly guest broke legacy PQ1 recovery"
+  rm -rf /home/ubuntu/timecrate-in /restore /etc/timecrate-capstone-marker /etc/timecrate-capstone-restored
+else no "legacy hybrid-pq1 backup failed: $(tail -3 /tmp/t65pq1.out)"; fi
 # the same box, classic posture: no envelope, still verifies — posture is per-kit, not per-box
 mkdir -p /tmp/tm/staging-classic
 if TIMECRATE_CRYPTO=classic TIMECRATE_STAGING=/tmp/tm/staging-classic TIMECRATE_INCLUDE=/tmp/inc.small TIMECRATE_EXCLUDE=/tmp/exc.small \
      "$TC" backup --no-upload --force >/tmp/t65c.out 2>&1; then
   ckit="$(ls /tmp/tm/staging-classic/timecrate-*.tar.zst.gpg 2>/dev/null | head -1)"
-  head -n1 "$ckit" 2>/dev/null | grep -q '^TIMECRATE-PQ1' \
+  head -n1 "$ckit" 2>/dev/null | grep -q '^TIMECRATE-PQ' \
     && no "classic kit grew a PQ envelope" || ok "classic kit has no PQ envelope"
   "$TC" verify "$ckit" >/tmp/t65cv.out 2>&1 && grep -q 'VERIFY OK' /tmp/t65cv.out \
     && ok "classic kit verifies beside hybrid ones" || no "classic verify failed: $(tail -2 /tmp/t65cv.out)"
@@ -3266,8 +3296,8 @@ EOF
   grep -q "git gap: $h67/proj has NO remote" "$t67/b1.out" && ! grep -q t67repo "$t67/b1.out" \
     && ok "the git watch list is checked as the account, and root expands no pattern from it" \
     || no "git watch: $(grep 'git gap' "$t67/b1.out" | tr '\n' '|')"
-  head -n1 "${kit67:-/dev/null}" 2>/dev/null | grep -q '^TIMECRATE-PQ1 ' \
-    && ok "...and it is a hybrid kit" || no "the kit is not hybrid"
+  head -n1 "${kit67:-/dev/null}" 2>/dev/null | grep -q '^TIMECRATE-PQ2 ' \
+    && ok "...and it is a PQ2 hybrid kit" || no "the kit is not PQ2 hybrid"
   [ -s "$s67/expected" ] && [ -z "$(find "$s67" ! -user "$u67" 2>/dev/null | head -1)" ] \
     && ok "status, history and the anti-rollback anchor are the account's own files" \
     || no "state files: $(ls -la "$s67" 2>&1 | tail -6 | tr '\n' '|')"
@@ -3605,6 +3635,173 @@ SHIM
 fi
 [ "$made67" = 1 ] && userdel -rf "$u67" >/dev/null 2>&1
 rm -rf "$t67" /root/t67repo
+
+echo "== T68: v3.3.0 PQ2 AEAD + SLH-DSA, root signer pin, rotating sweep, CACHEDIR.TAG, failure logging, local prune, harden PQ =="
+t68=/tmp/t68; rm -rf "$t68"; mkdir -p "$t68/etc" "$t68/staging" "$t68/remote" "$t68/src/cache"
+# a) pq-envelope.py self-test (HKDF-SHA512, AES-256-GCM AEAD, header AAD, truncation, SLH-DSA)
+python3 "$REPO/deploy/pq-envelope.py" selftest >"$t68/selftest.out" 2>&1 \
+  && grep -q 'PQ2 SELFTEST OK' "$t68/selftest.out" \
+  && ok "pq-envelope.py selftest passes (AEAD + AAD + SLH-DSA + tamper)" \
+  || no "pq-envelope.py selftest failed: $(tail -2 "$t68/selftest.out")"
+
+# b) CACHEDIR.TAG exclusion + dry-run / MAX_MB breakdown + failure logging + local prune
+printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$t68/src/cache/CACHEDIR.TAG"
+dd if=/dev/zero of="$t68/src/cache/junk.bin" bs=1M count=3 2>/dev/null
+echo keep68 > "$t68/src/keep.txt"
+printf 'tmp/t68/src\n' > "$t68/etc/include"; : > "$t68/etc/exclude"
+cat > "$t68/etc/timecrate.conf" <<E68
+TIMECRATE_USER=root
+TIMECRATE_REMOTE=$t68/remote
+TIMECRATE_MIN_MB=0
+TIMECRATE_MAX_MB=20
+E68
+tc68(){ env TIMECRATE_SYSTEM_CONF="$t68/etc/timecrate.conf" TIMECRATE_ETC="$t68/etc" \
+  TIMECRATE_CONF="$t68/conf" TIMECRATE_STATE="$t68/state" TIMECRATE_STAGING="$t68/staging" \
+  TIMECRATE_LOCK="$t68/lock" TIMECRATE_INCLUDE="$t68/etc/include" TIMECRATE_EXCLUDE="$t68/etc/exclude" \
+  "$TC" "$@"; }
+tc68 init >"$t68/init.out" 2>&1 && tc68 pq init >"$t68/pqi.out" 2>&1 \
+  && ok "T68 isolated init + pq init succeeded" || no "T68 init failed: $(tail -2 "$t68/init.out" "$t68/pqi.out")"
+
+tc68 backup --dry-run >"$t68/dry.out" 2>&1
+grep -q 'MiB' "$t68/dry.out" && grep -q 'tmp/t68/src' "$t68/dry.out" \
+  && ok "backup --dry-run prints top contributors by MiB" \
+  || no "dry-run lacked MiB breakdown: $(tail -4 "$t68/dry.out")"
+
+# With TIMECRATE_EXCLUDE_CACHES=1 (default), 3MB cache dir is excluded (staged ~0 MB < 2 MB cap)
+if TIMECRATE_MAX_MB=2 TIMECRATE_EXCLUDE_CACHES=1 tc68 backup >"$t68/bcache1.out" 2>&1; then
+  ok "TIMECRATE_EXCLUDE_CACHES=1 skips CACHEDIR.TAG directories"
+else no "CACHEDIR.TAG directory was not skipped: $(tail -2 "$t68/bcache1.out")"; fi
+
+# With TIMECRATE_EXCLUDE_CACHES=0 and MAX_MB=2, 3MB cache dir triggers cap + MiB breakdown + fail log + status.json last_failure
+if TIMECRATE_MAX_MB=2 TIMECRATE_EXCLUDE_CACHES=0 tc68 backup >"$t68/bcache0.out" 2>&1; then
+  no "MAX_MB=2 did not refuse 3MB uncached backup"
+else
+  grep -q 'exceeds cap' "$t68/bcache0.out" && grep -q 'top contributors' "$t68/bcache0.out" && grep -q 'MiB' "$t68/bcache0.out" \
+    && ok "MAX_MB breach refuses and prints MiB size breakdown automatically" \
+    || no "MAX_MB breach lacked breakdown: $(tail -n 6 "$t68/bcache0.out")"
+fi
+grep -q ' fail ' "$t68/state/log" \
+  && tc68 status --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if "MAX_MB" in d.get("last_failure","") else 1)' \
+  && ok "failed backup writes fail row to log and surfaces last_failure in status.json" \
+  || no "failed backup did not surface last_failure in log/status.json"
+
+# Next clean backup clears last_failure
+sleep 1
+TIMECRATE_CRYPTO=hybrid tc68 backup >"$t68/bok.out" 2>&1 \
+  && tc68 status --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("last_failure","") == "" else 1)' \
+  && ok "subsequent clean backup clears last_failure in status.json" \
+  || no "clean backup did not clear last_failure"
+
+# c) verify-key works on PQ2 kits and catches missing PQ secret
+tc68 verify-key >"$t68/vk1.out" 2>&1 && grep -q 'VERIFY-KEY OK' "$t68/vk1.out" \
+  && ok "verify-key succeeds on PQ2 hybrid kits" || no "verify-key failed on PQ2 kit: $(tail -n 2 "$t68/vk1.out")"
+mv "$t68/conf/pq-secret.pem" "$t68/pq.bak"
+tc68 verify-key >"$t68/vk2.out" 2>&1 \
+  && no "verify-key passed on PQ2 kit without pq-secret.pem" \
+  || ok "verify-key rejects PQ2 kit when pq-secret.pem is missing"
+mv "$t68/pq.bak" "$t68/conf/pq-secret.pem"
+
+# d) escrow-doc default path (no arg) + .pdf suffix on a directory with a dot in its name
+tc68 escrow-doc >"$t68/ed1.out" 2>&1 && [ -s "$t68/conf/timecrate-ESCROW-DOC.txt" ] \
+  && grep -q 'PQ SIGNING PUBLIC KEY' "$t68/conf/timecrate-ESCROW-DOC.txt" \
+  && ok "escrow-doc default output works and includes SLH-DSA signing public key" \
+  || no "escrow-doc default output failed: $(tail -n 2 "$t68/ed1.out")"
+mkdir -p "$t68/dir.with.dot"
+tc68 escrow-doc --format pdf "$t68/dir.with.dot/sheet" >"$t68/ed2.out" 2>&1 \
+  && [ -s "$t68/dir.with.dot/sheet.pdf" ] \
+  && ok "escrow-doc --format pdf appends .pdf even when parent directory contains a dot" \
+  || no "escrow-doc --format pdf suffix bug on dot-dir: $(ls -la "$t68/dir.with.dot")"
+
+# e) local list / prune: refuses unsuperseded kit without --force, removes superseded kit with --yes
+sleep 1
+tc68 backup --no-upload >"$t68/blocal.out" 2>&1
+tc68 local list >"$t68/ll.out" 2>&1 && grep -q 'timecrate-' "$t68/ll.out" \
+  && ok "local list reports stranded local kits" || no "local list empty: $(cat "$t68/ll.out")"
+tc68 local prune --yes >"$t68/lp1.out" 2>&1 \
+  && no "local prune removed an unsuperseded local kit without --force" \
+  || ok "local prune refuses to delete a local kit newer than the remote"
+sleep 1
+tc68 backup >"$t68/bsup.out" 2>&1
+tc68 local prune --yes >"$t68/lp2.out" 2>&1 \
+  && [ "$(tc68 status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["local_kits"])')" = 0 ] \
+  && ok "local prune --yes removes superseded local kits and updates status.json" \
+  || no "local prune --yes failed: $(tail -n 2 "$t68/lp2.out")"
+
+# f) rotating recovery-drill --sweep N advances drill-cursor across multiple kits
+sleep 1; tc68 backup >/dev/null 2>&1
+tc68 recovery-drill --sweep 2 >"$t68/sw1.out" 2>&1 \
+  && grep -q 'remote sweep: 4 kits, 2/2' "$t68/sw1.out" && [ -s "$t68/state/drill-cursor" ] \
+  && ok "recovery-drill --sweep 2 verifies bounded slice (2/2 of 4) and writes drill-cursor" \
+  || no "rotating sweep 1: $(grep -E 'sweep|DRILL|ERROR' "$t68/sw1.out" | tail -n 3)"
+c68_1="$(cat "$t68/state/drill-cursor" 2>/dev/null || true)"
+tc68 recovery-drill --sweep 2 >"$t68/sw2.out" 2>&1 \
+  && grep -q 'remote sweep: 4 kits, 2/2' "$t68/sw2.out" && [ "$(cat "$t68/state/drill-cursor" 2>/dev/null)" != "$c68_1" ] \
+  && ok "second --sweep 2 rotates to the remaining slice" \
+  || no "rotating sweep 2 did not advance cursor: c1=$c68_1 c2=$(cat "$t68/state/drill-cursor" 2>/dev/null)"
+
+# g) harden shreds pq-secret.pem + on-box escrow sheet while keeping pq-sign-secret.pem
+tc68 escrow-confirm >/dev/null 2>&1
+printf 'SHRED\n' | tc68 harden --offbox-verified >"$t68/harden.out" 2>&1 \
+  && [ ! -e "$t68/conf/timecrate-secret.asc" ] \
+  && [ ! -e "$t68/conf/pq-secret.pem" ] \
+  && [ ! -e "$t68/conf/timecrate-ESCROW-DOC.txt" ] \
+  && [ -s "$t68/conf/pq-sign-secret.pem" ] \
+  && ok "harden shreds GPG secret, PQ secret, and on-box escrow doc while keeping SLH-DSA signing secret" \
+  || no "harden left decryption material or removed signing key: $(ls -la "$t68/conf")"
+
+# h) root-owned signer.pin on restore --to-root for a non-root user
+u68=tcuser68; made68=0; r68=/var/lib/timecrate-t68
+if id "$u68" >/dev/null 2>&1 || useradd -m -s /bin/bash "$u68" >/dev/null 2>&1; then
+  made68=1
+  chmod 755 "$t68"
+  rm -rf "$r68"; mkdir -p "$r68/etc" "$r68/staging" "$t68/udest" "$t68/umark"
+  chmod 755 "$r68" "$r68/etc" "$t68/umark"; chmod 700 "$r68/staging"
+  echo pinproof68 > "$t68/umark/f"; chown -R "$u68:$u68" "$t68/udest"
+  printf 'tmp/t68/umark\n' > "$r68/etc/include"; : > "$r68/etc/exclude"
+  cat > "$r68/etc/timecrate.conf" <<EU68
+TIMECRATE_USER=$u68
+TIMECRATE_REMOTE=$t68/udest
+TIMECRATE_MIN_MB=0
+TIMECRATE_MAX_MB=20
+EU68
+  chmod 644 "$r68/etc/timecrate.conf" "$r68/etc/include" "$r68/etc/exclude"
+  tcu68(){ env -i PATH="$PATH" HOME=/root TIMECRATE_SYSTEM_CONF="$r68/etc/timecrate.conf" \
+    TIMECRATE_ETC="$r68/etc" TIMECRATE_STAGING="$r68/staging" TIMECRATE_LOCK="$r68/lock" \
+    TIMECRATE_INCLUDE="$r68/etc/include" TIMECRATE_EXCLUDE="$r68/etc/exclude" \
+    "$TC" "$@"; }
+  tcu68 init >"$t68/ui.out" 2>&1 && tcu68 backup >"$t68/ub.out" 2>&1
+  ukit68="$(ls "$t68/udest"/timecrate-*.tar.zst.gpg 2>/dev/null | head -1)"
+  rm -rf "$t68/umark"
+  # Without signer.pin (and without TIMECRATE_EXPECT_SIGNER), --to-root as root for non-root user MUST refuse
+  if tcu68 restore --local "$ukit68" --to-root --yes --force >"$t68/ur1.out" 2>&1; then
+    no "restore --to-root for non-root user succeeded WITHOUT root-owned signer.pin"
+  elif grep -q 'signer.pin\|pin-signer' "$t68/ur1.out" && [ ! -e "$t68/umark/f" ]; then
+    ok "restore --to-root for non-root user refuses without root-owned signer.pin"
+  else
+    no "wrong --to-root refusal without signer.pin: $(tail -n 2 "$t68/ur1.out")"
+  fi
+  # Pin signer as root -> signer.pin is root:root 0644 -> restore --to-root succeeds
+  if tcu68 config pin-signer >"$t68/upin.out" 2>&1 \
+     && [ "$(stat -c '%U:%a' "$r68/etc/signer.pin")" = "root:644" ] \
+     && tcu68 restore --local "$ukit68" --to-root --yes --force >"$t68/ur2.out" 2>&1 \
+     && [ "$(cat "$t68/umark/f" 2>/dev/null)" = pinproof68 ]; then
+    ok "config pin-signer creates root-owned signer.pin and enables verified restore --to-root"
+  else
+    no "pinned restore --to-root failed: $(tail -n 2 "$t68/upin.out" "$t68/ur2.out")"
+  fi
+  # Tamper signer.pin to a different fingerprint -> restore --to-root MUST refuse
+  printf 'gpg=0000000000000000000000000000000000000000\n' > "$r68/etc/signer.pin"
+  rm -rf "$t68/umark"
+  if tcu68 restore --local "$ukit68" --to-root --yes --force >"$t68/ur3.out" 2>&1; then
+    no "restore --to-root bypassed a mismatched root-owned signer.pin"
+  elif [ ! -e "$t68/umark/f" ]; then
+    ok "mismatched root-owned signer.pin blocks restore --to-root"
+  else
+    no "mismatched signer.pin extracted files"
+  fi
+fi
+[ "$made68" = 1 ] && userdel -rf "$u68" >/dev/null 2>&1
+rm -rf "$t68" "$r68"
 
 echo "==== RESULT: $PASS PASS / $FAIL FAIL ===="
 [ "$FAIL" -eq 0 ]

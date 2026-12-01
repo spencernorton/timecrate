@@ -19,6 +19,7 @@ rm -f "$root/../timecrate_${version}"_*.buildinfo "$root/../timecrate_${version}
 # No grep -q below: it exits at the first match, dpkg-deb dies of SIGPIPE, and pipefail turns a
 # good package into a failed build.
 dpkg-deb -c "$out/timecrate_${version}_all.deb" | grep -F './usr/bin/timecrate' >/dev/null
+dpkg-deb -c "$out/timecrate_${version}_all.deb" | grep -F './usr/libexec/timecrate/pq-envelope.py' >/dev/null
 dpkg-deb -c "$out/timecrate_${version}_all.deb" | grep -F './usr/lib/systemd/system/timecrate-backup.timer' >/dev/null
 dpkg-deb -c "$out/timecrate-gui_${version}_all.deb" | grep -F './usr/bin/timecrate-gui' >/dev/null
 # the transitional package exists to ship NO launcher: the old one leaving is its whole job

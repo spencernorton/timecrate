@@ -31,28 +31,36 @@ Only the latest tagged release is supported.
   - Status, history and the anti-rollback anchor are read and written as the account. Kits
     cross between root's staging directory, which is root-owned, and the account's processes
     as streams, never as paths.
-  - What `/etc/timecrate.env` sets is removed from the environment of those processes, except
-    names starting with `RCLONE_`.
+  - What `/etc/timecrate.env` sets is removed from the environment of those processes; `RCLONE_*`
+    variables are passed only to `rclone`, never to GnuPG, git or other helpers.
+  - Post-quantum key material from the account's home is read as the account (`user_cat`) into a
+    root-owned `0700` temporary directory before `openssl` or `pq-envelope.py` touches it, so root
+    never traverses user-owned paths.
+  - The backup and monthly drill systemd units run with `NoNewPrivileges=true` (dropping privileges
+    via `setpriv`, never `sudo`).
 
   Known limits:
   - A kit holds what the include list names, read as root, and the keys a kit is encrypted to
     and signed with are the account's to hold and to choose. So the account can read whatever
     is in a kit: leave out of the include list what that account must not see.
-  - For the same reason `restore --to-root` installs what the account's signing key signed:
-    the pinned fingerprint is in the account's home. Where root must not take the account's
-    word for it, give the fingerprint from the escrow sheet:
-    `sudo TIMECRATE_EXPECT_SIGNER=<fingerprint> timecrate restore <timestamp> --to-root`.
-  - The post-quantum key files in the account's home are read by root's `openssl` as key
-    material (they cannot name a program).
+  - For `restore --to-root`, root does not rely on the user-owned `signing.txt` alone: a root-owned
+    signer pin (`/etc/timecrate/signer.pin`, written by `sudo timecrate config pin-signer`,
+    `escrow-confirm`, or `harden`) pins both GPG and PQ (`SLH-DSA`) signing fingerprints, and
+    `--to-root` requires it (or explicit `TIMECRATE_EXPECT_SIGNER=<fingerprint>`) plus typed
+    `RESTORE` confirmation (or `--yes`).
   - A terminal shared between root and the account is protected from input injection by the
     kernel default (`dev.tty.legacy_tiocsti=0`, Linux 6.2 and later), not by Timecrate.
-- Every kit is encrypted to your public key (AES-256) and signed by a separate key. Every path that
-  extracts one verifies that signature, against a pinned fingerprint, before writing anything. The
-  remote is not trusted: a kit that is unsigned, or signed by another key, is refused.
-- The decryption key, its escrow file and the rclone token are excluded from every kit, derived
-  from the live configuration so that an edit to the exclude list cannot re-admit them.
+- Every kit is encrypted to your public key (AES-256) and signed by a separate key. In `hybrid` and
+  `hybrid-mceliece` postures (`TIMECRATE-PQ2`), the signed GPG kit is wrapped in a streaming
+  chunked AES-256-GCM AEAD envelope keyed by HKDF-SHA512 over `ML-KEM-1024` (and optionally
+  `Classic-McEliece-6960119`) and signed with hash-based `SLH-DSA-SHA2-256f`. Every path that
+  extracts a kit verifies its signature(s) against pinned fingerprints before writing anything. The
+  remote is not trusted: a kit that is unsigned, tampered with, truncated, or signed by another key
+  is refused.
+- The decryption key(s), escrow files, keyring and rclone configs are excluded from every kit,
+  derived from the live configuration so that an edit to the exclude list cannot re-admit them.
 - The window runs as the user and asks for administrator approval (polkit, `auth_admin` every
   time) only for the operations that need root, through an allow-list of commands.
 - Network: only the rclone remote(s) you configure, and whatever your `TIMECRATE_ALERT_CMD` and
-  `TIMECRATE_ESCROW_KEY_CMD` commands reach. Both run as root, with `/etc/timecrate.env` in their
+  `TIMECRATE_*ESCROW_KEY_CMD` commands reach. Both run as root, with `/etc/timecrate.env` in their
   environment: treat them as part of your trusted base.

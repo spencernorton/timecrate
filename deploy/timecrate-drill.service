@@ -10,9 +10,12 @@ OnFailure=timecrate-alert@%n.service
 
 [Service]
 Type=oneshot
+Nice=10
+IOSchedulingClass=idle
 TimeoutStartSec=2h
 EnvironmentFile=-/etc/timecrate.env
 # sandbox — same rationale and exclusions as the backup unit
+NoNewPrivileges=true
 ProtectSystem=full
 PrivateTmp=true
 ProtectKernelTunables=true

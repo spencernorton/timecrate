@@ -1,8 +1,11 @@
 [Unit]
 Description=Timecrate failure alert for %i
 Documentation=man:timecrate(1)
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot
+TimeoutStartSec=2min
 EnvironmentFile=-/etc/timecrate.env
 ExecStart=/usr/libexec/timecrate/alert.sh --unit-failed %i

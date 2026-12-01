@@ -1,4 +1,4 @@
-.TH TIMECRATE 1 "2026-11-11" "timecrate 3.2.3" "System Administration"
+.TH TIMECRATE 1 "2026-12-01" "timecrate 3.3.0" "System Administration"
 .SH NAME
 timecrate \- encrypted, signed, off\-site disaster\-recovery backup
 .SH SYNOPSIS
@@ -149,19 +149,28 @@ Write a printable recovery sheet holding the secret key, the signing public key,
 post\-quantum secret key when one exists, and the manual recovery steps, as plain text or as a
 PDF (\fB\-\-format\fR, or a \fB.pdf\fR suffix). Refuses to write anywhere inside the backup set.
 .TP
-.B pq " \fBinit\fR|\fBstatus\fR [\fB\-\-json\fR]"
-Manage the ML\-KEM\-1024 post\-quantum keypair. With
+.B pq " \fBinit\fR [\fB\-\-mceliece\fR|\fB\-\-signing\fR] | \fBimport\fR \fIfile\fR [\fB\-\-replace\fR] | \fBexport\fR [\fB\-\-mceliece\fR] [\fB\-\-out\fR \fIfile\fR] | \fBenable\fR [\fIposture\fR] | \fBdisable\fR | \fBstatus\fR [\fB\-\-json\fR]"
+Manage post\-quantum keys and kit encryption posture. With
 .B TIMECRATE_CRYPTO=hybrid
-each new kit is the ordinary signed GPG kit wrapped in a PQ envelope whose shared secret keys a
-symmetric AES\-256 layer; opening one needs both secrets. \fBinit\fR also runs it. Classic kits
-stay readable either way.
+each new kit is wrapped inline in a streaming \fBTIMECRATE\-PQ2\fR envelope (ML\-KEM\-1024 +
+HKDF\-SHA512 + chunked AES\-256\-GCM AEAD + hash\-based SLH\-DSA\-SHA2\-256f signature); with
+.B TIMECRATE_CRYPTO=hybrid\-mceliece
+a non\-lattice Classic McEliece 6960119 KEM is combined alongside ML\-KEM\-1024 (requires the
+optional \fBmceliece\fR or \fBpython3\-mceliece\fR package). \fBinit\fR also initializes PQ keys.
+Classic and legacy \fBTIMECRATE\-PQ1\fR kits remain readable in every posture.
+.TP
+.B local " \fBlist\fR | \fBprune\fR [\fB\-\-yes\fR] [\fB\-\-force\fR]"
+List or safely remove stranded local kits in staging once superseded on the remote.
 .TP
 .B escrow\-confirm
-Record that the key is safely escrowed off this machine. Clears the backup warning.
+Record that the current keys are safely escrowed off this machine, pin the root\-owned signer at
+.IR /etc/timecrate/signer.pin ,
+and clear the backup warning.
 .TP
-.B harden
-Delete the on\-box secret key and shred the on\-box escrow file, leaving the machine able to
-encrypt but never decrypt. Irreversible, and gated on proving an off\-box copy exists first.
+.B harden " [\fB\-\-offbox\-verified\fR]"
+Delete on\-box decryption secrets (GPG encryption secret, ML\-KEM/McEliece secrets, and on\-box
+escrow sheets), keeping signing secrets (GPG + SLH\-DSA) so nightly backups stay signed.
+Irreversible, and gated on proving off\-box copies exist first.
 .TP
 .B break\-glass " \fIfile\fR [\fItarget\fR]"
 Print, and then run, the raw
@@ -307,7 +316,8 @@ lines and never executed, and only these settings are taken from it:
 .BR TIMECRATE_MIN_MB ,
 .BR TIMECRATE_MAX_MB ,
 .BR TIMECRATE_ZSTD_LEVEL ,
-.BR TIMECRATE_ZSTD_LONG
+.BR TIMECRATE_ZSTD_LONG ,
+.BR TIMECRATE_EXCLUDE_CACHES
 and
 .BR TIMECRATE_GIT_WATCH .
 Anything else there is ignored with a warning: commands, paths and the include and exclude

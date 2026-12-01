@@ -1,3 +1,39 @@
+timecrate (3.3.0) resolute; urgency=medium
+
+  * Post-quantum TIMECRATE-PQ2 streaming authenticated envelope
+    (deploy/pq-envelope.py): HKDF-SHA512 + chunked AES-256-GCM AEAD binding
+    the full JSON header as AAD, hash-based SLH-DSA-SHA2-256f PQ signatures
+    via OpenSSL 3.5+, and optional non-lattice Classic McEliece 6960119
+    dual-KEM support (TIMECRATE_CRYPTO=hybrid-mceliece). 100% backward
+    compatible with TIMECRATE-PQ1 and classic GPG kits.
+  * Stream PQ2 wrapping inline during backup (single-pass sha256, ~100x
+    faster than v3.2 PQ1); add --compress-algo none and isolated GNUPGHOME
+    to legacy PQ1 wrap/unwrap.
+  * Fix verify-key on PQ1 and PQ2 hybrid kits, fix escrow-doc default path
+    refusal and .pdf suffix handling, and extend harden, escrow-doc,
+    escrow-confirm, recovery-drill and capstone for PQ secrets, PQ signing
+    public keys and Classic McEliece keys.
+  * Add root-owned signer pin (/etc/timecrate/signer.pin via
+    `config pin-signer`, `escrow-confirm` and `harden`) and typed RESTORE
+    confirmation (or --yes) for `restore --to-root`.
+  * Record failed backups in state/log and status.json (`last_failure`),
+    show single-pass MiB breakdowns on `--dry-run` and MAX_MB cap breaches,
+    honor CACHEDIR.TAG (`TIMECRATE_EXCLUDE_CACHES=1`), add pre-restore
+    free-space checks, partial upload remote cleanup, and `local list|prune`.
+  * Add scalable rotating monthly drill sweep (`TIMECRATE_DRILL_SWEEP` /
+    `--sweep N`), lock serialization against backup pruning, exact VALIDSIG
+    matching, live journal streaming in wrappers, and NoNewPrivileges=true
+    in systemd backup/drill units (replacing sudo -u with setpriv).
+  * Normalize packaged file mtimes to SOURCE_DATE_EPOCH for cross-checkout
+    reproducible builds.
+  * Overhaul timecrate-gui: surface backup failures prominently, show PQ2
+    encryption posture and stale/unverified escrow status, support older-kit
+    rollback restore (--force), PQ key import and posture controls, local
+    stranded-kit pruning, UTF-8-safe streaming, inline settings validation,
+    and cancelable operations.
+
+ -- Norvi <apt@globalentry.systems>  Tue, 01 Dec 2026 14:00:00 +0000
+
 timecrate (3.2.3) resolute; urgency=medium
 
   * coverage: the root / and a root given with a trailing slash are

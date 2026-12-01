@@ -35,11 +35,15 @@ sev="${1:-critical}" title="${2:-Timecrate alert}" key="${3:-}"
 
 printf '[timecrate][ALERT] %s: %s\n%s\n' "$sev" "$title" "$body" >&2
 [ -n "$cmd" ] || exit 0
-if [ ! -x "$cmd" ]; then
+if [ ! -f "$cmd" ] || [ ! -x "$cmd" ]; then
   printf '[timecrate][ALERT] TIMECRATE_ALERT_CMD=%s is not an executable file, so this alert was NOT delivered\n' "$cmd" >&2
   exit 1
 fi
-printf '%s\n' "$body" | "$cmd" "$sev" "$title" "$key"
+if command -v timeout >/dev/null 2>&1; then
+  printf '%s\n' "$body" | timeout "${TIMECRATE_ALERT_TIMEOUT:-60}" "$cmd" "$sev" "$title" "$key"
+else
+  printf '%s\n' "$body" | "$cmd" "$sev" "$title" "$key"
+fi
 rc=$?
 [ "$rc" = 0 ] || printf '[timecrate][ALERT] %s exited %s, so this alert was NOT delivered\n' "$cmd" "$rc" >&2
 exit "$rc"

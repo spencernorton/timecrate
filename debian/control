@@ -3,7 +3,7 @@ Section: admin
 Priority: optional
 Maintainer: Norvi <apt@globalentry.systems>
 Build-Depends: debhelper-compat (= 13)
-Standards-Version: 4.7.0
+Standards-Version: 4.7.2
 Rules-Requires-Root: no
 Homepage: https://github.com/spencernorton/timecrate
 
@@ -17,7 +17,10 @@ Depends: ${misc:Depends},
          rclone,
          zstd
 Recommends: qrencode
-Suggests: timecrate-gui
+Suggests: mceliece,
+          openssh-client,
+          python3-mceliece,
+          timecrate-gui
 Description: encrypted, signed off-site disaster-recovery backup
  Timecrate ships the irreplaceable slice of a machine - configuration,
  secrets, identity, hand-tuned state - to a cloud remote as a single
@@ -47,6 +50,7 @@ Depends: ${misc:Depends},
          pkexec,
          python3:any,
          python3-gi
+Recommends: adwaita-icon-theme
 Description: encrypted, signed off-site disaster-recovery backup (graphical interface)
  A GTK4 and libadwaita front-end for Timecrate: run and watch a backup,
  browse the archives held on the remote and restore one, run a recovery drill,

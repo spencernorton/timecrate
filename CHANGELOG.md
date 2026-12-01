@@ -4,6 +4,48 @@ All notable changes to Timecrate are documented here.
 
 ## Unreleased
 
+## 3.3.0 — 2026-12-01
+
+- **Post-quantum `TIMECRATE-PQ2` streaming authenticated envelope.** New hybrid kits (`TIMECRATE_CRYPTO=hybrid`,
+  or `hybrid-mceliece` when `mceliece`/`python3-mceliece` is installed) wrap the signed GPG kit in a
+  crypto-agile, streaming chunked AES-256-GCM AEAD envelope (`deploy/pq-envelope.py`, using only
+  standard system `libcrypto.so.3` and OpenSSL 3.5+ — no new runtime dependencies). Key and nonce
+  material are derived via HKDF-SHA512 over all KEM shared secrets and the header digest, every chunk
+  binds the full JSON header as AAD, and kits carry a standalone hash-based `SLH-DSA-SHA2-256f`
+  post-quantum signature (zero lattice assumptions) verified before decapsulation. Optional
+  `hybrid-mceliece` combines lattice (`ML-KEM-1024`) and code-based (`Classic-McEliece-6960119`)
+  KEMs in one envelope. Wrapping streams inline during backup in a single pass (~100× faster than
+  3.2 PQ1). Legacy `TIMECRATE-PQ1` and `classic` kits remain 100% readable in every posture, and
+  legacy PQ1 wrap/unwrap now passes `--compress-algo none` and isolates its temporary `GNUPGHOME`.
+- **Complete PQ lifecycle and key checks.** `verify-key` now inspects `PQ1` and `PQ2` hybrid kit
+  headers cleanly instead of failing; `escrow-doc` works with its default output path, fixes `.pdf`
+  suffix handling, and carries `pq-secret.pem`, `pq-sign-public.pem`, and `mceliece-secret.pem`;
+  `harden` verifies and shreds PQ/McEliece secrets and on-box escrow sheets while preserving both
+  GPG and SLH-DSA signing keys; `pq` gains `init [--mceliece] [--signing]`, auto-detecting `import`,
+  `export`, `enable`/`disable`, and expanded `status --json`; `import-key` accepts `--pq-key` and
+  `--pq-signing-pub`; `recovery-drill`, `drill-and-alert.sh` and `capstone-and-alert.sh` support
+  `TIMECRATE_PQ_ESCROW_KEY_CMD` and PQ2 recovery.
+- **Root-owned signer pin and `--to-root` confirmation.** Root-owned `/etc/timecrate/signer.pin`
+  (managed by `sudo timecrate config pin-signer`, `escrow-confirm`, and `harden`) pins both GPG and
+  PQ signing fingerprints out of the unprivileged account's reach; `restore --to-root` requires it
+  (or `TIMECRATE_EXPECT_SIGNER`) when root acts for a non-root account, and demands typed `RESTORE`
+  confirmation (or `--yes`).
+- **Failure visibility, size diagnostics, and efficiency.** Failed backups now record `fail` rows in
+  state history and surface `last_failure` in `status` and the GUI until cleared by a successful
+  backup. `backup --dry-run` and `MAX_MB` cap breaches print single-pass top contributors in MiB.
+  `TIMECRATE_EXCLUDE_CACHES=1` (default) honors `CACHEDIR.TAG` directories automatically. Added
+  pre-restore free-space checks, partial upload remote cleanup, and `timecrate local list|prune`.
+- **Scalable monthly drills and tightened systemd sandboxing.** Added rotating sweep support
+  (`TIMECRATE_DRILL_SWEEP=N` / `recovery-drill --sweep N`) with lock serialization against backup
+  pruning, exact `VALIDSIG` matching, streaming PQ2 sweep, live journal streaming in
+  `backup-and-alert.sh` and `drill-and-alert.sh`, `NoNewPrivileges=true` on backup/drill units
+  (replacing `sudo -u` with `setpriv`), `TimeoutStopSec=15min` on the capstone unit, and
+  `SOURCE_DATE_EPOCH` mtime normalization for cross-checkout reproducible `.deb` builds.
+- **Desktop window (`timecrate-gui`) overhaul.** Added prominent failure banner for failed backups,
+  PQ2 encryption posture and stale/unverified escrow status on the main window, rollback restore
+  (`--force`) for older kits, PQ key import and posture controls, local stranded-kit pruning,
+  cancelable operations, UTF-8-safe pipe streaming, inline settings validation, and scoped CSS.
+
 ## 3.2.3 — 2026-11-11
 
 - **`timecrate coverage` classifies the top of the filesystem.** Under the root `/`, which is one

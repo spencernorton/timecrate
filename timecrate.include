@@ -22,17 +22,11 @@ usr/share/keyrings
 ~/.ssh
 ~/.gnupg
 ~/.gitconfig
-~/.config/rclone
 
 # --- Shell and local automation (usually in no git repo) ---
 ~/.bashrc
 ~/.profile
-~/.config/systemd/user
-~/.config/environment.d
 ~/.local/bin
-
-# --- Desktop and application settings you hand-tuned ---
-~/.config/dconf/user
 
 # --- Your documents ---
 ~/Documents

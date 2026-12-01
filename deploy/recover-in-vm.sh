@@ -46,9 +46,11 @@ if [ "${1:-}" = --after-reboot ]; then
   [ "$FAIL" -eq 0 ]; exit
 fi
 
-echo "S1: install recovery tools (gpg, zstd, dconf) on the real OS"
-apt-get update -qq >/dev/null 2>&1
-apt-get install -y -qq gpg gpg-agent openssl zstd dconf-cli dbus >/dev/null 2>&1
+echo "S1: install recovery tools (gpg, zstd, openssl, python3, dconf) on the real OS"
+if ! { command -v gpg && command -v zstd && command -v openssl && command -v python3 && command -v dconf; } >/dev/null 2>&1; then
+  apt-get update -qq >/dev/null 2>&1
+  apt-get install -y -qq gpg gpg-agent openssl python3 zstd dconf-cli dbus >/dev/null 2>&1
+fi
 { command -v gpg && command -v zstd; } >/dev/null && ok "gpg + zstd installed" || no "tools not installable"
 
 echo "S2: import ONLY the escrowed key"
@@ -68,8 +70,23 @@ DEC=$IN/kit.tar.zst; ST=$IN/gpg-status
 mkdir -p /restore
 want=$(gpg --batch --show-keys --with-colons "$IN/signing-pub.asc" 2>/dev/null | awk -F: '/^fpr/{print $10; exit}')
 gpg --batch --import "$IN/signing-pub.asc" >/dev/null 2>&1
-# Tool-independent PQ unwrap before the existing signature gate.
-if [ "$(head -c 13 "$KIT")" = TIMECRATE-PQ1 ]; then
+# PQ unwrap (PQ2 or legacy PQ1) before the inner GPG signature gate.
+pq_hdr="$(head -c 13 "$KIT" 2>/dev/null || true)"
+if [ "$pq_hdr" = TIMECRATE-PQ2 ]; then
+  pqh=""
+  for c in "$IN/pq-envelope.py" /usr/libexec/timecrate/pq-envelope.py "$(dirname "$(readlink -f "$0")")/pq-envelope.py"; do
+    [ -r "$c" ] && { pqh="$c"; break; }
+  done
+  pqargs=(unwrap --input "$KIT" --output "$IN/inner.gpg")
+  [ -s "$IN/pq-secret.pem" ] && pqargs+=(--ml-kem-secret "$IN/pq-secret.pem")
+  [ -s "$IN/mceliece-secret.pem" ] && pqargs+=(--mceliece-secret "$IN/mceliece-secret.pem")
+  [ -s "$IN/pq-sign-public.pem" ] && pqargs+=(--sig-public "$IN/pq-sign-public.pem")
+  if [ -z "$pqh" ] || ! python3 "$pqh" "${pqargs[@]}" 2>"$IN/pq.err"; then
+    rm -f "$IN/inner.gpg"
+    no "PQ envelope recovery failed; nothing extracted"; result
+  fi
+  mv "$IN/inner.gpg" "$KIT"
+elif [ "$pq_hdr" = TIMECRATE-PQ1 ]; then
   if ! (
     set -euo pipefail
     umask 077
@@ -96,7 +113,12 @@ else
   no "kit NOT authenticated, nothing extracted (gpg=$grc, signer ${got:-none}, expected ${want:-none, no signing-pub.asc}): $(grep '^gpg: ' "$IN/gpg.err" 2>/dev/null | tail -1) [$(df -h "$IN" | awk 'NR==2{print $4}') free on $IN]"
   rm -f "$DEC"; result
 fi
-zstd -dc --long=27 < "$DEC" 2>"$IN/zstd.err" | tar --numeric-owner -xpf - -C /restore 2>"$IN/tar.err"
+ZLONG=27
+if [ -s "$IN/kit.meta.json" ]; then
+  zl="$(python3 -c 'import json,sys; v=json.load(open(sys.argv[1])).get("zstd_long",27); print(v if isinstance(v,int) and 10<=v<=31 else 27)' "$IN/kit.meta.json" 2>/dev/null || echo 27)"
+  [ -n "$zl" ] && ZLONG="$zl"
+fi
+zstd -dc "--long=$ZLONG" < "$DEC" 2>"$IN/zstd.err" | tar --numeric-owner -xpf - -C /restore 2>"$IN/tar.err"
 x=("${PIPESTATUS[@]}")
 rm -f "$DEC"
 # The manifests directory is named after the tool that wrote the kit, and the engine writes it
