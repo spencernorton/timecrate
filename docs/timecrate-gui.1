@@ -1,4 +1,4 @@
-.TH TIMECRATE\-GUI 1 "2026-12-01" "timecrate 3.3.0" "User Commands"
+.TH TIMECRATE\-GUI 1 "2026-12-01" "timecrate 3.4.0" "User Commands"
 .SH NAME
 timecrate\-gui \- graphical front-end for Timecrate backups
 .SH SYNOPSIS
@@ -7,13 +7,17 @@ timecrate\-gui \- graphical front-end for Timecrate backups
 .B timecrate\-gui
 is a GTK4 and libadwaita front-end for
 .BR timecrate (1).
-It shows the live state of the backup \(em the archives held on the remote, when the last backup
-ran, whether the encryption key has been escrowed and whether the last recovery drill passed \(em
-and runs backups, restores and drills.
+Its main window opens directly onto a monthly
+.B Backup Calendar
+highlighting every day with a successful backup in your desktop accent colour, paired with quick
+actions (Back Up Now, Preview, Recovery Drill), a clickable archive list for restoring, and
+collapsible recovery and activity drawers. Actionable warnings (failed backups or drills, paused
+timers, unpinned account, unconfirmed or stale key escrow, stranded local archives) appear as
+banners at the top only when attention is needed.
 .PP
 It is a front-end only. Every operation is carried out by
 .BR timecrate (1),
-whose output is shown verbatim in the activity log, and both read the same configuration.
+whose output is shown verbatim in the command log, and both read the same configuration.
 Anything done here can be done from the command line, and a machine with no graphical session
 loses no capability.
 .PP
@@ -22,72 +26,54 @@ Operations that need root are run through
 so you are asked to authenticate each time. Cancelling that prompt cancels the operation and
 changes nothing.
 .SH RESTORING
-Selecting an archive fetches it, verifies its checksum and signature, decrypts it and extracts it
-into a staging directory for you to inspect. Your running system is not overwritten. Archives
-written before 3.0.0 are listed and restored the same way.
+Clicking a highlighted day on the calendar filters the archive list below to that day and offers a
+direct
+.B Restore...
+action. Selecting an archive fetches it, verifies its checksum and signature, decrypts it and
+extracts it into a staging directory for you to inspect. Your running system is not overwritten.
+Archives written before 3.0.0 are listed and restored the same way.
 .PP
 Under
-.BR "Checks and recovery" ,
-a bare\-metal restore extracts the newest archive straight over
+.BR "Recovery and Activity" ,
+.B Checks and recovery
+provides archive verification, bare\-metal restore straight over
 .I /
-after the same signature check, and only once you type
+(after the same signature check and typing
 .B RESTORE
-to confirm; break\-glass recovers from an archive already on disk, into a folder you choose.
-.SH REMOTE AND FOLDER
-The
-.B Remote and folder
-page shows where backups are written, which account they go to, whether the authorisation is still
-valid, whether the folder can be reached right now, and how much space the provider reports. From
-it you can connect or re-authorise a provider, test that the folder can be both listed and written
-to, browse the remote and choose a different folder, and make this machine forget the remote.
-.PP
-Choosing a folder does not take effect immediately: the backup count at both the current and the
-new location is shown first, because repointing away from a folder that holds backups leaves them
-in place and invisible. Forgetting a remote deletes nothing and does not revoke access at the
-provider.
-.PP
-Besides Google Drive and Dropbox, the destination can be a
+to confirm), and break\-glass recovery from an archive already on disk into a chosen folder.
+.SH SETTINGS
+Settings (the gear button or
+.BR Ctrl+, )
+are organised into three pages:
+.TP
+.B General
+Automatic backup and recovery drill systemd timers (including
+.B Daily at a time you choose
+in 24\-hour HH:MM), scheduled backup pause (1, 3, 7 or 30 days), included/excluded path lists,
+coverage viewer, cache exclusion toggle, and collapsible
+.B Retention and safety rails
+(daily/monthly/yearly counts, size rails, compression level, unpushed git watch), failure alerts,
+and active configuration files. Timer and pause changes apply when Settings is closed, with
+administrator approval.
+.TP
+.B Destination
+Provider selection (Google Drive, Dropbox, a
 .B Folder on this computer or an attached drive
 or
-.BR "Another rclone remote" ,
-one you already set up with
-.BR "rclone config" .
-A local folder must be writable by the account the backups run as, and one on the same disk does not
-protect against that disk failing. It is shown as a folder, with no account or sign-in, and cannot
-be forgotten; choose another destination instead.
-.PP
+.BR "Another rclone remote" ),
+current folder with reachability badge, backup count, provider quota and folder browser, account
+and sign\-in status, connect/test/forget actions, and optional
 .B Second copy
-sends every backup to a second place as well, chosen the same two ways, or turns that off. It
-changes nothing about the first destination.
-.SH SCHEDULE
-The
-.B Schedule
-page sets how often the backup and the recovery drill run. Besides the presets, the backup can run
-.B Daily at a time you choose
-(a 24\-hour HH:MM). Changes are applied when the settings window is closed, each with administrator
-approval, even if nothing else in it changed.
-.PP
-.B Pause scheduled backups
-skips the scheduled backups for 1, 3, 7 or 30 days; the recovery drill still runs. While a pause is
-in force the main window says so at the top, with a button to resume.
-.PP
-If the scheduled runs are not yet tied to an account, the main window says so at the top: the
-nightly run would otherwise act as root and fail to find the keys, although a backup started from
-the window still works. The button there pins the account you are using.
-.SH KEYS AND RECOVERY
-The
-.B Keys and recovery
-page reports the encryption key, the signing key, whether their secret halves are on this
-machine, and whether the escrow has been confirmed for the key actually in use. From it you can
-import an escrowed key onto a rebuilt machine, check that this machine can read the backups,
-export the key for escrow, write a printable recovery sheet, and record that a copy exists
-off\-box. On a machine with no key at all, the window offers to restore an existing identity
-before it offers to generate a new one \(em generating one where backups already exist would leave
-them unreadable.
-.PP
+mirroring. Choosing a folder shows the backup counts at both locations before switching; forgetting
+a remote deletes nothing and does not revoke provider access.
+.TP
+.B Security
+Encryption algorithm selection (Classic, Hybrid PQ2, Dual\-KEM PQ2), post\-quantum key status and
+generation/import, GPG encryption key status with import/export, signing key status and root
+pinning, escrow confirmation, printable TXT and PDF recovery sheets, and decryption verification.
 .B harden
-is reported here but not offered: its safety check is an interactive off\-box comparison that a
-process with no terminal cannot carry out, so a button could only skip it. Run it from
+is reported here but not offered because its safety check requires an interactive terminal; run it
+from
 .BR timecrate (1).
 .SH FILES
 .TP

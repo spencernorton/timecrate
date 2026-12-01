@@ -1,3 +1,21 @@
+timecrate (3.4.0) resolute; urgency=medium
+
+  * Replace the non-actionable Status and Encryption cards on the
+    timecrate-gui main page with an interactive Backup Calendar showing
+    accent-aligned colored blocks for every day with a successful backup,
+    multi-backup indicators, failed-day markers, month navigation, and
+    click-to-filter restore controls.
+  * Promote actionable health states (failed backup, failed recovery drill,
+    paused schedule, unpinned account, unconfirmed/stale escrow, stranded
+    local archives) to persistent banners that stay hidden when healthy,
+    and fold advanced recovery/activity rows into compact drawers.
+  * Streamline timecrate-gui Settings from four tabs into three focused
+    pages (General, Destination, Security) with a one-click header gear
+    button, live next-run subtitles, collapsible Retention and safety
+    rails, and consolidated Destination and Security rows.
+
+ -- Norvi <apt@globalentry.systems>  Tue, 01 Dec 2026 18:35:00 +0000
+
 timecrate (3.3.0) resolute; urgency=medium
 
   * Post-quantum TIMECRATE-PQ2 streaming authenticated envelope
