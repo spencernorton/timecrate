@@ -26,7 +26,6 @@ __pycache__
 # --- trash and thumbnails ---
 ~/.local/share/Trash
 ~/.thumbnails
-~/.cache
 
 # --- add your own bulk here, e.g. ---
 #~/Downloads

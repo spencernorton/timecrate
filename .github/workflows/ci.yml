@@ -39,13 +39,16 @@ jobs:
       - name: Shell and Python
         run: |
           shellcheck -S warning -x -e SC1091,SC2029 timecrate deploy/*.sh tests/*.sh scripts/*.sh
-          python3 -m py_compile gui/timecrate-gui scripts/check_public_content.py scripts/test_public_content.py
+          python3 -m py_compile deploy/pq-envelope.py gui/timecrate-gui scripts/check_public_content.py scripts/test_public_content.py
       - name: Build twice, compare, lintian
         run: |
           git config --system --add safe.directory "$GITHUB_WORKSPACE"
           scripts/build.sh /tmp/one
-          scripts/build.sh /tmp/two
+          cp -a . /tmp/src-mtime
+          find /tmp/src-mtime -not -path '*/.git/*' -exec touch -h -d '2020-01-01T00:00:00Z' {} +
+          /tmp/src-mtime/scripts/build.sh /tmp/two
           for f in /tmp/one/*.deb; do cmp "$f" "/tmp/two/$(basename "$f")"; done
+          rm -rf /tmp/src-mtime
           lintian --fail-on error,warning /tmp/one/*.deb
           mkdir -p dist/deb
           cp /tmp/one/*.deb dist/deb/

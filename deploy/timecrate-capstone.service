@@ -1,7 +1,7 @@
 [Unit]
 Description=Timecrate quarterly capstone (rebuild a machine from a kit, in a real booted VM)
 Documentation=man:timecrate(1) https://github.com/spencernorton/timecrate/blob/main/docs/RESTORE.md
-After=network-online.target
+After=network-online.target timecrate-backup.service timecrate-drill.service
 Wants=network-online.target
 # systemd only honours OnFailure in [Unit]; in [Service] it is silently ignored and the quarterly
 # drill could fail and alert nobody.
@@ -18,5 +18,7 @@ EnvironmentFile=-/etc/timecrate.env
 ExecStart=/usr/libexec/timecrate/capstone-and-alert.sh
 # a full rebuild installs a machine's packages in the VM; it is slow on purpose
 TimeoutStartSec=90min
+# Allow purge_vm time to destroy the key-bearing VM on stop/timeout before SIGKILL.
+TimeoutStopSec=15min
 Nice=10
 IOSchedulingClass=idle

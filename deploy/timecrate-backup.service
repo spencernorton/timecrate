@@ -17,7 +17,8 @@ TimeoutStartSec=4h
 # Optional ('-'): a missing secrets file must degrade alerting, never stop the backup itself.
 EnvironmentFile=-/etc/timecrate.env
 # sandbox — a root unit parsing cloud-fetched data. Deliberately NOT set: ProtectHome (reads
-# /home) and NoNewPrivileges (uses sudo -u for the user-context manifests).
+# /home). User-context helpers drop privilege via setpriv (never sudo), so NoNewPrivileges=true works.
+NoNewPrivileges=true
 ProtectSystem=full
 PrivateTmp=true
 ProtectKernelTunables=true

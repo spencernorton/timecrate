@@ -112,6 +112,8 @@ J
       # encrypt-only (post-harden) with a STALE escrow: the two states most easily misreported
       printf '{"encryption_fpr":"AAAA1111BBBB2222CCCC3333DDDD4444EEEE5555","encryption_secret_present":false,"signing_fpr":"9999888877776666555544443333222211110000","signing_secret_present":true,"signing_public_present":true,"escrow_state":"confirmed","escrow_fpr":"0000000000000000000000000000000000000000","escrow_when":"2026-01-01T00:00:00-06:00","escrow_file_on_box":true}\n'
     fi ;;
+  "pq status")
+    printf '{"supported":true,"format":"pq2","ml_kem":true,"slh_dsa":true,"mceliece":false,"aead":true,"crypto":"classic"}\n' ;;
   *) echo "stub: unhandled '$*'" >&2; exit 2 ;;
 esac
 STUB
@@ -1239,6 +1241,140 @@ else no "GTK rejected a text as markup in an earlier scenario: $(rejected /tmp/g
 if grep -qE 'Adw\.(Action|Combo|Entry|Expander)Row\(' "$GUI"; then
   no "a row is made straight from libadwaita, not from the window's plain rows: $(grep -nE 'Adw\.(Action|Combo|Entry|Expander)Row\(' "$GUI" | head -3 | cut -c1-80)"
 else ok "every row is one of the window's plain rows"; fi
+
+echo "== G10: v3.3.0 failure banner, PQ2 posture, stale escrow, older-kit restore, non-UTF8, permissions =="
+cat > /tmp/gs/v330.py <<'V330'
+import importlib.machinery, importlib.util, json, os, stat, sys, tempfile
+import gi
+gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib
+
+cfg_home = tempfile.mkdtemp()
+os.environ["XDG_CONFIG_HOME"] = cfg_home
+spec = importlib.util.spec_from_loader(
+    "tcgui", importlib.machinery.SourceFileLoader("tcgui", os.environ["GUI"]))
+tcgui = importlib.util.module_from_spec(spec); spec.loader.exec_module(tcgui)
+failures, finished = [], []
+
+def check(cond, msg):
+    if not cond:
+        failures.append(msg)
+
+class Probe(Adw.Application):
+    def do_activate(self):
+        win = tcgui.Window(self)
+        win.present()
+
+        def script():
+            while not (win.status and win.kit_names):
+                yield
+            base = dict(win.status)
+
+            # 1. Persistent failure banner + PQ2 posture + stale/unverified escrow + local prune visibility
+            win._on_status(True, json.dumps(dict(
+                base, last_failure="staged size 9999 MB exceeds MAX_MB 2000 MB",
+                last_failure_at="2026-12-01T03:00:00-07:00", crypto="hybrid",
+                escrow_confirmed=False, escrow_state="stale", local_kits=1)))
+            check(win.fail_banner.get_revealed() and "MAX_MB" in win.fail_banner.get_title(),
+                  "fail_banner did not show last_failure: %r" % win.fail_banner.get_title())
+            check(win.p_cipher.get_label() == "PQ2 HYBRID",
+                  "p_cipher was %r for hybrid" % win.p_cipher.get_label())
+            check(win.p_escrow.get_label() == "STALE",
+                  "main window p_escrow was %r for stale" % win.p_escrow.get_label())
+            check(win.btn_prune_local.get_visible(), "Prune button hidden with local_kits=1")
+
+            win._on_status(True, json.dumps(dict(
+                base, last_failure="", crypto="hybrid-mceliece",
+                escrow_confirmed=False, escrow_state="unknown", local_kits=0)))
+            check(not win.fail_banner.get_revealed(), "fail_banner stayed after last_failure cleared")
+            check(win.p_cipher.get_label() == "DUAL-KEM PQ2",
+                  "p_cipher was %r for hybrid-mceliece" % win.p_cipher.get_label())
+            check(win.p_escrow.get_label() == "UNVERIFIED",
+                  "main window p_escrow was %r for unknown" % win.p_escrow.get_label())
+            check(not win.btn_prune_local.get_visible(), "Prune button visible with local_kits=0")
+
+            # 2. Allow-list updates (older-kit --force, --to-root --yes, local prune, pin-signer)
+            newest, older = win.kit_names[0], win.kit_names[-1]
+            for args, want in (
+                (["restore", older, "--force"], True),
+                (["restore", newest, "--to-root", "--yes"], True),
+                (["restore", newest, "--to-root", "--yes", "--allow-unsigned"], False),
+                (["local", "prune", "--yes"], True),
+                (["local", "prune", "--force"], False),
+                (["config", "pin-signer"], True),
+            ):
+                check(win._allowed_args(args) == want,
+                      "allow-list %s %r" % ("rejected" if want else "ACCEPTED", args))
+
+            # 3. Warning must NEVER overwrite a real failure banner
+            win.current_kind = "backup"
+            win.warnings = ["minor git gap warning"]
+            win._finish_action(False, "[timecrate][ERROR] disk full")
+            check("disk full" in win.banner.get_title() and "Warning:" not in win.banner.get_title(),
+                  "warning overwrote failure banner: %r" % win.banner.get_title())
+
+            # 4. Non-UTF-8 bytes in run_async do not fail or stall
+            seen = []
+            tcgui.run_async(
+                ["python3", "-c", "import sys; sys.stdout.buffer.write(b'raw \\xff\\xfe ok\\n')"],
+                lambda ok, out: seen.append((ok, out)))
+            for _ in range(8):
+                if seen:
+                    break
+                yield
+            check(bool(seen) and seen[0][0] and "raw" in seen[0][1] and "ok" in seen[0][1],
+                  "run_async failed on non-UTF-8 output: %r" % seen)
+
+            # 5. CoverageDialog hides reading banner once loaded
+            real_async = tcgui.run_async
+            tcgui.run_async = lambda argv, cb, **kw: cb(True, json.dumps({"entries": [], "unlisted_over_warn": []}))
+            cov = tcgui.CoverageDialog(win)
+            tcgui.run_async = real_async
+            check(not cov.banner.get_visible(), "CoverageDialog left reading banner visible after load")
+
+            # 6. write_user_config creates 0600 files + .bak backup; TIMECRATE_EXCLUDE_CACHES toggles cleanly
+            dlg = tcgui.SettingsDialog(win, dict(base, exclude_caches=True))
+            dlg.rows["TIMECRATE_EXCLUDE_CACHES"].set_active(False)
+            dlg._save()
+            p = tcgui.user_config_path()
+            mode = stat.S_IMODE(os.stat(p).st_mode)
+            check(mode == 0o600, "user config mode is %o, expected 600" % mode)
+            check("TIMECRATE_EXCLUDE_CACHES=0" in open(p, encoding="utf-8").read(),
+                  "TIMECRATE_EXCLUDE_CACHES=0 not written")
+            tcgui.write_user_config({"TIMECRATE_KEEP": 10})
+            check(os.path.exists(p + ".bak"), "write_user_config did not write .bak")
+
+            finished.append(True)
+
+        gen = script()
+        def step():
+            try:
+                next(gen)
+                return True
+            except StopIteration:
+                self.quit()
+                return False
+            except Exception as exc:
+                failures.append("%s: %s" % (type(exc).__name__, exc))
+                self.quit()
+                return False
+        GLib.timeout_add(250, step)
+        GLib.timeout_add(30000, lambda: (failures.append("timed out"), self.quit())[1])
+
+Probe(application_id="dev.norvi.TimecrateV330").run([])
+if not finished:
+    failures.append("v330 probe did not finish")
+for f in failures:
+    print("ASSERT " + f)
+sys.exit(1 if failures else 0)
+V330
+if xvfb-run -a --server-args="-screen 0 1100x950x24" python3 /tmp/gs/v330.py > /tmp/gs/v330.out 2>&1 \
+   && [ -z "$(rejected /tmp/gs/v330.out)" ]; then
+  ok "v3.3.0 GUI failure banner, PQ2 posture, allow-list, non-UTF-8, coverage & 0600 config verified"
+else
+  no "v3.3.0 GUI checks failed:"
+  { grep ASSERT /tmp/gs/v330.out; rejected /tmp/gs/v330.out; } | head -8 | sed 's/^/    /'
+fi
 
 echo "==== GUI RESULT: $PASS PASS / $FAIL FAIL ===="
 [ "$FAIL" -eq 0 ]

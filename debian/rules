@@ -11,7 +11,7 @@ override_dh_auto_install:
 	install -D -m 0644 timecrate.include debian/timecrate/etc/timecrate/include
 	install -D -m 0644 timecrate.exclude debian/timecrate/etc/timecrate/exclude
 	# --- what the units run ---
-	for f in backup-and-alert.sh drill-and-alert.sh capstone-and-alert.sh overnight-suite.sh alert.sh; do \
+	for f in backup-and-alert.sh drill-and-alert.sh capstone-and-alert.sh overnight-suite.sh alert.sh pq-envelope.py; do \
 	  install -D -m 0755 "deploy/$$f" "debian/timecrate/usr/libexec/timecrate/$$f"; \
 	done
 	# recover-in-vm.sh runs INSIDE the capstone's guest, not on this host: it is data here, and
@@ -40,3 +40,9 @@ override_dh_auto_install:
 # backup running during an upgrade is left to finish.
 override_dh_installsystemd:
 	dh_installsystemd --restart-after-upgrade
+
+execute_after_dh_fixperms:
+	# Normalize every packaged file mtime to SOURCE_DATE_EPOCH so builds from different
+	# checkouts or copied trees produce byte-identical .deb archives.
+	find debian/timecrate debian/timecrate-gui debian/time-machine-gui -print0 \
+	  | xargs -0r touch -h -d "@$(SOURCE_DATE_EPOCH)"

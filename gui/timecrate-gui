@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import tempfile
 from datetime import datetime
 
@@ -58,6 +59,15 @@ class EntryRow(_Plain, Adw.EntryRow):
 
 class ExpanderRow(_Plain, Adw.ExpanderRow):
     pass
+
+
+def SwitchRow(**props):
+    """Adw.SwitchRow is final in libadwaita, so it cannot inherit _Plain; turn markup off first."""
+    row = Adw.SwitchRow()
+    row.set_use_markup(False)
+    for name, value in props.items():
+        row.set_property(name.replace("_", "-"), value)
+    return row
 
 # Kits written before 3.0.0 carry the previous name; they are the same series.
 KIT_RE = re.compile(r"(?:timecrate|timemachine)-(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})\.tar\.zst\.gpg$")
@@ -119,6 +129,14 @@ MILESTONES = {
         ("decompress", "Decrypting and extracting to staging", 0.80),
         ("done.", "Restore staged for inspection", 1.0),
     ],
+    "restore-root": [
+        ("fetching", "Fetching the selected archive", 0.25),
+        ("decrypt + signature verification", "Verifying the signature", 0.55),
+        ("decompress", "Decrypting and extracting over /", 0.80),
+        ("done.", "Restored over /", 1.0),
+    ],
+    "local": [],
+    "pin-signer": [],
     "schedule": [],
     "escrow-confirm": [],
     "paths": [],
@@ -138,6 +156,7 @@ MILESTONES = {
 # closing the window silently revert a folder change made on the Remote page.
 SETTINGS = [
     ("TIMECRATE_GIT_WATCH", "git_watch"),
+    ("TIMECRATE_EXCLUDE_CACHES", "exclude_caches"),
     ("TIMECRATE_KEEP", "keep"),
     ("TIMECRATE_KEEP_MONTHLY", "keep_monthly"),
     ("TIMECRATE_KEEP_YEARLY", "keep_yearly"),
@@ -145,7 +164,8 @@ SETTINGS = [
     ("TIMECRATE_MAX_MB", "max_mb"),
     ("TIMECRATE_ZSTD_LEVEL", "zstd_level"),
 ]
-TEXT_SETTINGS = {"TIMECRATE_GIT_WATCH"}   # everything else here is numeric
+TEXT_SETTINGS = {"TIMECRATE_GIT_WATCH"}      # free-text settings
+BOOL_SETTINGS = {"TIMECRATE_EXCLUDE_CACHES"}  # 1/0 toggle settings; everything else is numeric
 
 # Pill colours, per scheme, with the contrast each pair measures against that scheme's window
 # background. GTK4 CSS cannot branch on the colour scheme, so the app reloads these when it
@@ -218,11 +238,15 @@ def write_user_config(values):
     file — there is no invoking user for them to be inferred from.
     """
     path = user_config_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    had_existing = False
     try:
         with open(path, encoding="utf-8") as fh:
-            lines = fh.read().splitlines()
+            raw_existing = fh.read()
+        lines = raw_existing.splitlines()
+        had_existing = True
     except FileNotFoundError:
+        raw_existing = ""
         lines = [
             "# Timecrate - per-user settings, written by the Timecrate settings window.",
             "# Overrides /etc/timecrate/timecrate.conf; the environment still wins over both.",
@@ -241,11 +265,31 @@ def write_user_config(values):
         else:
             lines.append(entry)
 
+    # Match the CLI engine's write_user_setting: keep a 0600 backup before atomic replace.
+    if had_existing:
+        bak = path + ".bak"
+        try:
+            bfd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.fchmod(bfd, 0o600)
+            with os.fdopen(bfd, "w", encoding="utf-8") as bfh:
+                bfh.write(raw_existing)
+        except OSError:
+            pass
+
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
+    tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(tfd, 0o600)
+    with os.fdopen(tfd, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines).rstrip() + "\n")
     os.replace(tmp, path)
     return path
+
+
+def _decode_gbytes(data):
+    if data is None:
+        return ""
+    raw = data.get_data()
+    return raw.decode("utf-8", errors="replace") if raw else ""
 
 
 def run_async(argv, on_done, parsed=False):
@@ -254,6 +298,9 @@ def run_async(argv, on_done, parsed=False):
     Everything this window renders comes through here. It used to be two blocking subprocess.run
     calls with 40-second timeouts, on the GTK main loop - so a slow remote froze the entire
     window for up to eighty seconds with no way to tell that from a crash.
+
+    Uses raw-byte communicate_async (decoding UTF-8 with replacement) so non-UTF-8 filenames or
+    tool output never trigger a GLib conversion error or stall the callback.
 
     parsed: the caller reads the output as data (JSON, a list). The engine's warnings go to
     stderr, and on one pipe a single warning ahead of a JSON document emptied every view, so
@@ -264,17 +311,20 @@ def run_async(argv, on_done, parsed=False):
             Gio.SubprocessFlags.STDERR_PIPE if parsed else Gio.SubprocessFlags.STDERR_MERGE))
     except GLib.Error as exc:
         GLib.idle_add(on_done, False, exc.message)
-        return
+        return None
 
     def finished(process, result):
         try:
-            _ok, out, err = process.communicate_utf8_finish(result)
+            _ok, out_b, err_b = process.communicate_finish(result)
+            out = _decode_gbytes(out_b)
+            err = _decode_gbytes(err_b)
             ok = process.get_successful()
-            on_done(ok, (out or "") if ok else (out or "") + (err or ""))
+            on_done(ok, out if ok else out + err)
         except GLib.Error as exc:
             on_done(False, exc.message)
 
-    proc.communicate_utf8_async(None, None, finished)
+    proc.communicate_async(None, None, finished)
+    return proc
 
 
 class KitRow(ActionRow):
@@ -321,6 +371,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         self.window = window
         self.rows = {}
         self._schedule_baseline = {}
+        self._closed = False
 
         self.remote_page = RemotePage(window)      # built first: the Backup page links to it
 
@@ -404,6 +455,12 @@ class SettingsDialog(Adw.PreferencesDialog):
             "Space-separated repository paths. Before each backup the engine warns, by name, "
             "about any that have commits you have not pushed — the kit backs up the working "
             "tree, not .git.")
+        caches = SwitchRow(
+            title="Skip cache directories",
+            subtitle="Ignore folders marked with a CACHEDIR.TAG file")
+        caches.set_active(bool(status.get("exclude_caches", True)))
+        contents.add(caches)
+        self.rows["TIMECRATE_EXCLUDE_CACHES"] = caches
 
         self.add(self.remote_page)
 
@@ -494,17 +551,23 @@ class SettingsDialog(Adw.PreferencesDialog):
         about.add(row)
         written = ActionRow(
             title="Changes here are written to",
-            subtitle="%s\nIt overrides the system file. `timecrate config` shows what wins."
+            subtitle="%s\nIt overrides the system file. Run timecrate config to see what wins."
                      % user_config_path())
         written.set_subtitle_selectable(True)
         about.add(written)
 
         # what the rows held when this window opened; only differences are written back
         self._baseline = self._read_rows()
-        self.connect("closed", lambda *_: self._save())
+        self.connect("closed", self._on_closed)
+
+    def _on_closed(self, *_args):
+        self._closed = True
+        self._save()
 
     def _load_alerts(self):
         def done(ok, out):
+            if self._closed:
+                return
             if not ok:
                 self.alert_row.set_subtitle("could not check")
                 return
@@ -563,6 +626,8 @@ class SettingsDialog(Adw.PreferencesDialog):
 
     def _load_schedule(self):
         def done(ok, out):
+            if self._closed:
+                return
             if not ok:
                 self.schedule_note.set_title("Could not read the current schedule")
                 self.schedule_note.set_subtitle(
@@ -649,7 +714,12 @@ class SettingsDialog(Adw.PreferencesDialog):
         values = {}
         for name, _key in SETTINGS:
             row = self.rows[name]
-            values[name] = row.get_text().strip() if name in TEXT_SETTINGS else int(row.get_value())
+            if name in TEXT_SETTINGS:
+                values[name] = row.get_text().strip()
+            elif name in BOOL_SETTINGS:
+                values[name] = 1 if row.get_active() else 0
+            else:
+                values[name] = int(row.get_value())
         return values
 
     def _save(self):
@@ -706,6 +776,8 @@ class ImportKeyDialog(Adw.Dialog):
         self.window, self.on_done = window, on_done
         self.key_path = None
         self.signing_path = None
+        self.pq_key_path = None
+        self.pq_sign_path = None
         self._temp = None
 
         page = Adw.PreferencesPage()
@@ -730,6 +802,24 @@ class ImportKeyDialog(Adw.Dialog):
         self.sign_row.add_suffix(pick2)
         group.add(self.sign_row)
 
+        self.pq_key_row = ActionRow(
+            title="Post-quantum secret key",
+            subtitle="optional — pq-secret.pem (needed for hybrid PQ2/PQ1 backups)")
+        self.pq_key_row.set_subtitle_selectable(True)
+        pick3 = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER)
+        pick3.connect("clicked", lambda *_: self._choose("pq_key"))
+        self.pq_key_row.add_suffix(pick3)
+        group.add(self.pq_key_row)
+
+        self.pq_sign_row = ActionRow(
+            title="Post-quantum signing public key",
+            subtitle="optional — pq-sign-public.pem (for PQ2 SLH-DSA verification)")
+        self.pq_sign_row.set_subtitle_selectable(True)
+        pick4 = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER)
+        pick4.connect("clicked", lambda *_: self._choose("pq_sign"))
+        self.pq_sign_row.add_suffix(pick4)
+        group.add(self.pq_sign_row)
+
         paste = Adw.PreferencesGroup(title="…or paste it")
         page.add(paste)
         self.textview = Gtk.TextView(monospace=True, wrap_mode=Gtk.WrapMode.CHAR)
@@ -749,10 +839,17 @@ class ImportKeyDialog(Adw.Dialog):
         view.add_top_bar(Adw.HeaderBar())
         view.set_content(page)
         self.set_child(view)
+        self.connect("closed", lambda *_: self._cleanup())
 
     def _choose(self, which):
+        titles = {
+            "key": "Escrowed secret key",
+            "signing": "Signing public key",
+            "pq_key": "Post-quantum secret key (PEM)",
+            "pq_sign": "Post-quantum signing public key (PEM)",
+        }
         dialog = Gtk.FileDialog()
-        dialog.set_title("Signing public key" if which == "signing" else "Escrowed secret key")
+        dialog.set_title(titles.get(which, "Choose a key file"))
 
         def picked(source, result):
             try:
@@ -762,6 +859,12 @@ class ImportKeyDialog(Adw.Dialog):
             if which == "signing":
                 self.signing_path = path
                 self.sign_row.set_subtitle(path)
+            elif which == "pq_key":
+                self.pq_key_path = path
+                self.pq_key_row.set_subtitle(path)
+            elif which == "pq_sign":
+                self.pq_sign_path = path
+                self.pq_sign_row.set_subtitle(path)
             else:
                 self.key_path = path
                 self.file_row.set_subtitle(path)
@@ -776,6 +879,7 @@ class ImportKeyDialog(Adw.Dialog):
         text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False).strip()
         if not text:
             return None
+        self._cleanup()
         fd, path = tempfile.mkstemp(prefix="timecrate-import-", suffix=".asc")
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -838,6 +942,10 @@ class ImportKeyDialog(Adw.Dialog):
             args = [TC, "import-key", path, "--yes"]
             if self.signing_path:
                 args += ["--signing-pub", self.signing_path]
+            if self.pq_key_path:
+                args += ["--pq-key", self.pq_key_path]
+            if self.pq_sign_path:
+                args += ["--pq-signing-pub", self.pq_sign_path]
 
             def done(ok, out):
                 self._cleanup()
@@ -900,8 +1008,8 @@ def confirm_destination(window, target, parent, on_chosen, mirror=False, checkin
     def done(ok, out):
         if checking:
             checking(False)
-        body = "\n".join(window._clean(l) for l in out.strip().splitlines()
-                         if l.strip() and "DRY RUN" not in l)
+        body = "\n".join(window._clean(line) for line in out.strip().splitlines()
+                         if line.strip() and "DRY RUN" not in line)
         if not ok:
             window.report(body.splitlines()[-1] if body else "Could not check that folder.")
             return
@@ -938,7 +1046,7 @@ def choose_rclone_remote(window, on_name):
         if not remotes:
             dialog = Adw.AlertDialog(
                 heading="No rclone remotes yet",
-                body="Add one in a terminal with `rclone config`, then come back here.")
+                body="Add one in a terminal with rclone config, then come back here.")
             dialog.add_response("close", "Close")
         else:
             dialog = Adw.AlertDialog(heading="Choose an rclone remote",
@@ -1144,7 +1252,10 @@ class CoverageDialog(Adw.Dialog):
         self.reload()
 
     def reload(self):
+        self.banner.set_visible(True)
+
         def done(ok, out):
+            self.banner.set_visible(False)
             for g in list(self._groups()):
                 self.page.remove(g)
             if not ok:
@@ -1180,17 +1291,38 @@ class CoverageDialog(Adw.Dialog):
                 # Capped deliberately, and the cap is stated rather than silently truncating —
                 # a list that quietly stops is how you conclude there is nothing more to see.
                 for e in rows[:60]:
-                    r = ActionRow(title="/" + e["path"],
-                                      subtitle=(e["rule"] if e["rule"] and e["rule"] != "-" else ""))
+                    full_path = "/" + e["path"]
+                    r = ActionRow(title=full_path,
+                                  subtitle=(e["rule"] if e["rule"] and e["rule"] != "-" else ""))
                     r.set_subtitle_selectable(True)
                     r.add_suffix(Gtk.Label(label=human_bytes(e["kb"] * 1024) if e["kb"] else "",
                                            valign=Gtk.Align.CENTER))
+                    if state == "UNLISTED":
+                        btn = Gtk.Button(label="Include", valign=Gtk.Align.CENTER)
+                        btn.add_css_class("flat")
+                        btn.set_tooltip_text("Add %s to the include list" % full_path)
+                        btn.connect("clicked", lambda _b, p=full_path: self._toggle_path("include", p))
+                        r.add_suffix(btn)
+                    elif state in ("included", "partial"):
+                        btn = Gtk.Button(label="Exclude", valign=Gtk.Align.CENTER)
+                        btn.add_css_class("flat")
+                        btn.set_tooltip_text("Add %s to the exclude list" % full_path)
+                        btn.connect("clicked", lambda _b, p=full_path: self._toggle_path("exclude", p))
+                        r.add_suffix(btn)
                     group.add(r)
                 if len(rows) > 60:
                     group.add(ActionRow(title="… and %d more not shown" % (len(rows) - 60)))
                 self.page.add(group)
 
         run_async([TC, "coverage", "--json"], done, parsed=True)
+
+    def _toggle_path(self, which, full_path):
+        self.window.queue_privileged(
+            ["paths", which, "add", full_path], on_finished=self._after_path_change)
+
+    def _after_path_change(self):
+        self.reload()
+        self.window.refresh()
 
     def _groups(self):
         out, w = [], self.page.get_first_child()
@@ -1276,7 +1408,7 @@ class PathsEditor(Adw.Dialog):
                     title="Could not read the list",
                     subtitle=self.window._clean(out.strip().splitlines()[-1]) if out.strip() else ""))
                 return
-            entries = [l.strip() for l in out.splitlines() if l.strip()]
+            entries = [line.strip() for line in out.splitlines() if line.strip()]
             self.group.set_title("%d entr%s" % (len(entries), "y" if len(entries) == 1 else "ies"))
             for entry in entries:
                 row = ActionRow(title=entry)
@@ -1408,7 +1540,8 @@ class RemotePage(Adw.PreferencesPage):
     def _pill(self, group, title, icon):
         row = self._row(group, title, icon)
         pill = Gtk.Label(label="…", valign=Gtk.Align.CENTER)
-        pill.add_css_class("pill"); pill.add_css_class("neutral")
+        pill.add_css_class("pill")
+        pill.add_css_class("neutral")
         row.add_suffix(pill)
         return row, pill
 
@@ -1560,7 +1693,7 @@ class RemotePage(Adw.PreferencesPage):
                 "The folder must be writable by this account. A folder on the same disk does "
                 "not protect against that disk failing — use an attached drive or another "
                 "machine." if kind == 2 else
-                "Use a remote you already set up with `rclone config`, then pick a folder on it.")
+                "Use a remote you already set up with rclone config, then pick a folder on it.")
             self.btn_connect.set_label("Choose folder…" if kind == 2 else "Choose remote…")
             return
         self.row_connect.set_title("Connect")
@@ -1601,7 +1734,7 @@ class RemotePage(Adw.PreferencesPage):
 
         def done(ok, out):
             self.btn_connect.set_sensitive(True)
-            last = [l for l in out.strip().splitlines() if l.strip()]
+            last = [line for line in out.strip().splitlines() if line.strip()]
             msg = self.window._clean(last[-1]) if last else ""
             self.window.log_line(msg)
             if ok:
@@ -1623,7 +1756,7 @@ class RemotePage(Adw.PreferencesPage):
 
         def done(ok, out):
             self.btn_test.set_sensitive(True)
-            last = [l for l in out.strip().splitlines() if l.strip()]
+            last = [line for line in out.strip().splitlines() if line.strip()]
             msg = self.window._clean(last[-1]) if last else ""
             self.window.log_line(msg)
             # the engine already distinguishes missing path / bad token / read-only, so show
@@ -1674,6 +1807,7 @@ class KeysPage(Adw.PreferencesPage):
         super().__init__(title="Keys", icon_name="dialog-password-symbolic")
         self.window = window
         self.keys = {}
+        self.pq = {}
 
         ident = Adw.PreferencesGroup(
             title="Identity",
@@ -1687,31 +1821,38 @@ class KeysPage(Adw.PreferencesPage):
 
         crypto = Adw.PreferencesGroup(
             title="Encryption",
-            description="Hybrid wraps each new backup in an ML-KEM-1024 post-quantum envelope "
-                        "around the same signed GPG kit; opening one needs both secret keys, "
-                        "and both are on the recovery sheet. Backups already made stay readable "
-                        "either way.")
+            description="Hybrid PQ2 wraps each new backup in a streaming AES-256-GCM post-quantum "
+                        "envelope (ML-KEM-1024 + hash-based SLH-DSA signatures, plus optional "
+                        "Classic McEliece defense-in-depth) around the signed GPG archive. "
+                        "Existing classic, PQ1, and PQ2 backups stay readable in every posture.")
         self.add(crypto)
         self.crypto_row = ComboRow(
             title="Encryption algorithm",
             subtitle="Applies to new backups; change it any time")
         crypto_model = Gtk.StringList()
         crypto_model.append("Classic — RSA-4096 + AES-256")
-        crypto_model.append("Hybrid — ML-KEM-1024 + RSA-4096 (post-quantum)")
+        crypto_model.append("Hybrid PQ2 — ML-KEM-1024 + SLH-DSA + AES-256-GCM")
+        crypto_model.append("Dual-KEM PQ2 — ML-KEM-1024 + Classic McEliece + SLH-DSA")
         self.crypto_row.set_model(crypto_model)
         self.crypto_row.set_selected(0)
         self._crypto_guard = False
         self.crypto_row.connect("notify::selected", lambda *_: self._crypto_changed())
         crypto.add(self.crypto_row)
         self.btn_pq = self._action(
-            crypto, "Post-quantum key",
-            "Hybrid backups wrap to this ML-KEM-1024 key. Generate it once, then download a "
-            "fresh recovery sheet — the sheet is its escrow.", "Generate", self._pq_init)
+            crypto, "Post-quantum keys",
+            "Generate the ML-KEM-1024 encryption key and SLH-DSA signing key (and Classic "
+            "McEliece when available), then download a fresh recovery sheet.",
+            "Generate", self._pq_init)
+        self.btn_pq_import = self._action(
+            crypto, "Import a post-quantum key",
+            "Restore pq-secret.pem, mceliece-secret.pem, or pq-sign-public.pem from your escrow "
+            "so this machine can open or verify PQ2/PQ1 archives.",
+            "Import PQ…", self._pq_import)
 
         act = Adw.PreferencesGroup(
             title="Recovery",
             description="Everything here works without administrator rights, except confirming "
-                        "the escrow.")
+                        "the escrow and pinning the signing key for bare-metal restores.")
         self.add(act)
         self.btn_import = self._action(
             act, "Import an escrowed key",
@@ -1728,15 +1869,20 @@ class KeysPage(Adw.PreferencesPage):
             "any location that would end up inside a backup.", "Export…", self._export)
         self.btn_sheet = self._action(
             act, "Recovery sheet (TXT)", "A printable plain-text page with the keys (GPG and, "
-            "when present, the post-quantum key) and the steps to use them.",
+            "when present, post-quantum keys) and the steps to use them.",
             "Write…", self._sheet)
         self.btn_sheet_pdf = self._action(
             act, "Recovery sheet (PDF)", "The same sheet as a printable PDF, for download and "
             "storage with your other recovery documents.", "Write PDF…", self._sheet_pdf)
         self.btn_confirm = self._action(
             act, "Mark the key as escrowed",
-            "Records that a copy exists off this machine, and which key it is. Needs "
+            "Records that a copy exists off this machine, and which keys it covers. Needs "
             "administrator approval.", "Confirm", self._confirm_escrow)
+        self.btn_pin_signer = self._action(
+            act, "Pin signing key (root)",
+            "Stores the signing fingerprint in root-owned /etc/timecrate/signer.pin so "
+            "bare-metal restores over / verify signatures against a root-protected trust anchor.",
+            "Pin", self._pin_signer)
 
         # `harden` is reported here, deliberately not offered. It is the one irreversible act in
         # the tool, and its safety check is an interactive off-box comparison that a subprocess
@@ -1776,7 +1922,7 @@ class KeysPage(Adw.PreferencesPage):
     # ---------- state ----------
 
     def reload(self):
-        def done(ok, out):
+        def done_keys(ok, out):
             if not ok:
                 self.r_enc.set_subtitle("could not read the keyring")
                 self.window._set_pill(self.p_enc, "UNKNOWN", "error")
@@ -1784,32 +1930,45 @@ class KeysPage(Adw.PreferencesPage):
             try:
                 self.keys = json.loads(out)
             except ValueError:
-                self.r_enc.set_subtitle("unreadable output from `timecrate keys`")
+                self.r_enc.set_subtitle("unreadable output from timecrate keys")
                 return
             self._render()
 
-        run_async([TC, "keys", "--json"], done, parsed=True)
+        def done_pq(ok, out):
+            if not ok:
+                return
+            try:
+                self.pq = json.loads(out)
+            except ValueError:
+                return
+            if self.keys:
+                self._render()
+
+        run_async([TC, "keys", "--json"], done_keys, parsed=True)
+        run_async([TC, "pq", "status", "--json"], done_pq, parsed=True)
 
     def _render(self):
         k = self.keys
         fpr = k.get("encryption_fpr") or ""
         w = self.window
         if not fpr and not k.get("keyring_readable", True):
+            cfg_dir = k.get("config_dir") or "the key store"
             self.r_enc.set_subtitle(
                 "cannot be read by this account — %s is owned by %s"
-                % (k.get("config_dir") or "the key store", k.get("keyring_owner") or "another user"))
+                % (cfg_dir, k.get("keyring_owner") or "another user"))
             w._set_pill(self.p_enc, "UNREADABLE", "error")
             self.r_sign.set_subtitle("unknown while the key store is unreadable")
             self.r_escrow.set_subtitle("unknown while the key store is unreadable")
             self.r_pq.set_subtitle("unknown while the key store is unreadable")
             w._set_pill(self.p_escrow, "UNKNOWN", "warning")
-            for b in (self.btn_export, self.btn_verify, self.btn_import):
+            for b in (self.btn_export, self.btn_verify, self.btn_import, self.btn_pq_import,
+                      self.btn_pin_signer):
                 b.set_sensitive(False)
             self.hint.set_title("The key store is not readable by this account")
             self.hint.set_subtitle(
-                "This is what an `init` run under sudo leaves behind: the keyring lives in your "
-                "home but belongs to root. Until that is fixed this window cannot report or "
-                "change anything about the key. `sudo timecrate keys` can still read it.")
+                "An init run under sudo leaves the key store owned by root. Until ownership is "
+                "returned this window cannot read or change your keys. Fix it in a terminal with: "
+                "sudo chown -hR %s: %s" % (GLib.get_user_name(), cfg_dir))
             self.hint.set_visible(True)
             return
         if not fpr:
@@ -1824,21 +1983,40 @@ class KeysPage(Adw.PreferencesPage):
             w._set_pill(self.p_enc, "ENCRYPT ONLY", "warning")
 
         sfpr = k.get("signing_fpr") or ""
+        pq_sfpr = k.get("pq_sig_fpr") or ""
+        pinned = k.get("signer_pinned")
         if not sfpr:
-            self.r_sign.set_subtitle("none — archives from this machine would be unsigned")
+            sign_text = "none — archives from this machine would be unsigned"
         elif k.get("signing_public_present"):
-            self.r_sign.set_subtitle("%s — signatures can be verified here" % sfpr)
+            sign_text = "%s — signatures verified here" % sfpr
         else:
-            self.r_sign.set_subtitle("%s — public half MISSING, so restores here cannot "
-                                     "authenticate an archive" % sfpr)
+            sign_text = ("%s — public half MISSING, so restores here cannot authenticate an archive"
+                         % sfpr)
+        if pq_sfpr:
+            sign_text += " · SLH-DSA %s…" % pq_sfpr[:12]
+        if sfpr and pinned is True:
+            sign_text += " · root-pinned"
+        elif sfpr and pinned is False:
+            sign_text += " · not root-pinned"
+        self.r_sign.set_subtitle(sign_text)
+        self.btn_pin_signer.set_sensitive(bool(sfpr))
+        self.btn_pin_signer.set_label("Refresh pin" if pinned else "Pin")
 
+        pqfpr = k.get("pq_fpr") or ""
+        mcfpr = k.get("mceliece_fpr") or ""
         state = k.get("escrow_state", "none")
-        if state == "confirmed" and k.get("escrow_fpr") == fpr:
+        escrow_mismatch = (
+            (k.get("escrow_fpr") and fpr and k.get("escrow_fpr") != fpr)
+            or (k.get("escrow_pq_fpr") and pqfpr and k.get("escrow_pq_fpr") != pqfpr)
+            or (k.get("escrow_mceliece_fpr") and mcfpr and k.get("escrow_mceliece_fpr") != mcfpr)
+        )
+        if state == "confirmed" and not escrow_mismatch and k.get("escrow_fpr") == fpr:
             self.r_escrow.set_subtitle("confirmed %s for this key" % (k.get("escrow_when") or ""))
             w._set_pill(self.p_escrow, "CONFIRMED", "success")
         elif state == "confirmed":
             self.r_escrow.set_subtitle(
-                "confirmed for %s, which is not the key in use" % (k.get("escrow_fpr") or "?"))
+                "confirmed for %s, which does not match the current key set"
+                % (k.get("escrow_fpr") or "?"))
             w._set_pill(self.p_escrow, "STALE", "error")
         elif state == "unknown":
             self.r_escrow.set_subtitle(
@@ -1848,27 +2026,49 @@ class KeysPage(Adw.PreferencesPage):
             self.r_escrow.set_subtitle("no copy of this key is known to exist off this machine")
             w._set_pill(self.p_escrow, "ACTION NEEDED", "error")
 
-        pqfpr = k.get("pq_fpr") or ""
+        mc_part = ""
+        if mcfpr:
+            mc_part = (" · Classic McEliece %s… (%s)"
+                       % (mcfpr[:12], "secret on box" if k.get("mceliece_secret_present") else "escrow only"))
         if pqfpr and k.get("pq_secret_present"):
-            self.r_pq.set_subtitle("%s… — ML-KEM-1024, secret on this box" % pqfpr[:16])
+            self.r_pq.set_subtitle("%s… — ML-KEM-1024, secret on this box%s" % (pqfpr[:16], mc_part))
             w._set_pill(self.p_pq, "READY", "success")
         elif pqfpr:
-            self.r_pq.set_subtitle("%s… — public key only; the secret is escrow-only" % pqfpr[:16])
+            self.r_pq.set_subtitle("%s… — public key only; the secret is escrow-only%s"
+                                   % (pqfpr[:16], mc_part))
             w._set_pill(self.p_pq, "ESCROW ONLY", "warning")
         else:
             self.r_pq.set_subtitle("none — hybrid backups need one (Encryption section)")
             w._set_pill(self.p_pq, "NOT SET UP", "warning")
-        self.btn_pq.set_sensitive(not pqfpr)
+
+        mc_avail = bool(self.pq.get("mceliece"))
+        if not pqfpr:
+            self.btn_pq.set_label("Generate")
+            self.btn_pq.set_sensitive(True)
+        elif mc_avail and not mcfpr:
+            self.btn_pq.set_label("Add McEliece")
+            self.btn_pq.set_sensitive(True)
+        else:
+            self.btn_pq.set_label("Generated")
+            self.btn_pq.set_sensitive(False)
+
+        crypto_mode = k.get("crypto") or "classic"
         self._crypto_guard = True
-        self.crypto_row.set_selected(1 if k.get("crypto") == "hybrid" else 0)
+        if crypto_mode == "hybrid-mceliece":
+            self.crypto_row.set_selected(2)
+        elif crypto_mode in ("hybrid", "hybrid-pq1"):
+            self.crypto_row.set_selected(1)
+        else:
+            self.crypto_row.set_selected(0)
         self._crypto_guard = False
 
         self.btn_export.set_sensitive(bool(k.get("encryption_secret_present")))
         self.btn_verify.set_sensitive(bool(fpr))
+        self.btn_pq_import.set_sensitive(True)
         if fpr and not k.get("encryption_secret_present"):
             self.hint.set_title("This machine is encrypt-only")
             self.hint.set_subtitle(
-                "The secret key was removed by `harden`, or was never imported. Restoring here "
+                "The secret key was removed by harden, or was never imported. Restoring here "
                 "needs the escrowed copy — import it above.")
             self.hint.set_visible(True)
         else:
@@ -1878,6 +2078,32 @@ class KeysPage(Adw.PreferencesPage):
 
     def _import(self):
         ImportKeyDialog(self.window, self._after_change).present(self.window)
+
+    def _pq_import(self):
+        dialog = Gtk.FileDialog()
+        dialog.set_title("Import a post-quantum key (PEM)")
+
+        def picked(source, result):
+            try:
+                path = source.open_finish(result).get_path()
+            except GLib.Error:
+                return
+
+            def done(ok, out):
+                last = out.strip().splitlines()[-1] if out.strip() else ""
+                if ok:
+                    self.window.toast("Post-quantum key imported")
+                    self.window.log_line(self.window._clean(last) or ("imported PQ key from %s" % path))
+                    self._after_change()
+                else:
+                    self.window.report(self.window._clean(last) or "Could not import PQ key.")
+
+            run_async([TC, "pq", "import", path], done)
+
+        dialog.open(self.window, None, picked)
+
+    def _pin_signer(self):
+        self.window.queue_privileged(["config", "pin-signer"], on_finished=self._after_change)
 
     def _after_change(self):
         self.reload()
@@ -1889,7 +2115,7 @@ class KeysPage(Adw.PreferencesPage):
 
         def done(ok, out):
             self.btn_verify.set_sensitive(True)
-            last = [l for l in out.strip().splitlines() if l.strip()]
+            last = [line for line in out.strip().splitlines() if line.strip()]
             msg = self.window._clean(last[-1]) if last else ""
             if ok:
                 self.window.toast("This machine can read the backups")
@@ -1954,35 +2180,53 @@ class KeysPage(Adw.PreferencesPage):
     def _crypto_changed(self):
         if self._crypto_guard:
             return
-        value = "hybrid" if self.crypto_row.get_selected() == 1 else "classic"
+        selected = self.crypto_row.get_selected()
+        value = {0: "classic", 1: "hybrid", 2: "hybrid-mceliece"}.get(selected, "classic")
         try:
             path = write_user_config({"TIMECRATE_CRYPTO": value})
         except OSError as exc:
             self.window.report("Could not save the encryption setting: %s" % exc)
             return
         self.keys["crypto"] = value
+        labels = {
+            "classic": "Classic",
+            "hybrid": "Hybrid PQ2 (post-quantum)",
+            "hybrid-mceliece": "Dual-KEM PQ2 (ML-KEM + Classic McEliece)",
+        }
         self.window.log_line("encryption algorithm set to %s (written to %s)" % (value, path))
-        self.window.toast("Encryption: %s"
-                          % ("Hybrid (post-quantum)" if value == "hybrid" else "Classic"))
+        self.window.toast("Encryption: %s" % labels[value])
         if value == "hybrid" and not self.keys.get("pq_fpr"):
             self.window.report(
-                "Hybrid is on, but there is no post-quantum key yet — Generate one in the "
+                "Hybrid PQ2 is on, but there is no post-quantum key yet — click Generate in the "
                 "Encryption section, then download a fresh recovery sheet.")
+        elif value == "hybrid-mceliece" and not self.keys.get("mceliece_fpr"):
+            if self.pq.get("mceliece"):
+                self.window.report(
+                    "Dual-KEM PQ2 is on, but there is no Classic McEliece key yet — click "
+                    "Add McEliece in the Encryption section, then download a fresh recovery sheet.")
+            else:
+                self.window.report(
+                    "Dual-KEM PQ2 needs the mceliece or python3-mceliece package installed "
+                    "(sudo apt install mceliece python3-mceliece), then run timecrate pq init --mceliece.")
         self.window.refresh()
 
     def _pq_init(self):
         self.btn_pq.set_sensitive(False)
+        args = [TC, "pq", "init"]
+        if self.pq.get("mceliece"):
+            args.append("--mceliece")
 
         def done(ok, out):
             last = out.strip().splitlines()[-1] if out.strip() else ""
             if ok:
-                self.window.toast("Post-quantum key ready — download a fresh recovery sheet")
+                self.window.toast("Post-quantum keys ready — download a fresh recovery sheet")
                 self.window.log_line(self.window._clean(last))
             else:
-                self.window.report(self.window._clean(last) or "Could not generate the PQ key.")
+                self.window.report(self.window._clean(last) or "Could not generate the PQ keys.")
             self.reload()
+            self.window.refresh()
 
-        run_async([TC, "pq", "init"], done)
+        run_async(args, done)
 
     def _confirm_escrow(self):
         dialog = Adw.AlertDialog(
@@ -1994,8 +2238,8 @@ class KeysPage(Adw.PreferencesPage):
         dialog.add_response("confirm", "Yes, a copy exists")
         dialog.set_response_appearance("confirm", Adw.ResponseAppearance.SUGGESTED)
         dialog.set_close_response("cancel")
-        dialog.connect("response", lambda _d, r: self.window.queue_privileged(["escrow-confirm"])
-                       if r == "confirm" else None)
+        dialog.connect("response", lambda _d, r: self.window.queue_privileged(
+            ["escrow-confirm"], on_finished=self._after_change) if r == "confirm" else None)
         dialog.present(self.window)
 
 
@@ -2007,7 +2251,9 @@ class Window(Adw.ApplicationWindow):
         self.current_kind = None
         self.keys = {}
         self._first_run_shown = False
-        self._privileged_done = None
+        self._queued_callbacks = []
+        self._active_proc = None
+        self._cancelled = False
         self.last_error = ""
         self.warnings = []
         self.kit_names = []
@@ -2049,6 +2295,8 @@ class Window(Adw.ApplicationWindow):
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         # Persistent state, kept apart from `banner`, which every run and every error overwrites.
+        self.fail_banner = Adw.Banner(use_markup=False, button_label="Open Journal")
+        self.fail_banner.connect("button-clicked", lambda *_: self._open_full_log())
         self.pause_banner = Adw.Banner(use_markup=False, button_label="Resume")
         self.pause_banner.connect("button-clicked",
                                   lambda *_: self.queue_privileged(["pause", "off"]))
@@ -2057,7 +2305,7 @@ class Window(Adw.ApplicationWindow):
                   "find the keys.", button_label="Use this account")
         self.pin_banner.connect("button-clicked", lambda *_: self.queue_privileged(
             ["config", "set-user", GLib.get_user_name()]))
-        for persistent in (self.pause_banner, self.pin_banner):
+        for persistent in (self.fail_banner, self.pause_banner, self.pin_banner):
             persistent.set_revealed(False)
             box.append(persistent)
         self.banner = Adw.Banner(use_markup=False)
@@ -2116,11 +2364,11 @@ class Window(Adw.ApplicationWindow):
         pills = PILL_DARK if dark else PILL_LIGHT
         self.pill_palette = pills          # what was actually applied, for the contrast check
         css = ("""
-        .pill { border-radius: 999px; padding: 3px 9px; font-weight: 700; font-size: 0.86em; }
-        .pill.success { color: %(success_fg)s; background: alpha(%(success_bg)s, %(alpha)s); }
-        .pill.warning { color: %(warning_fg)s; background: alpha(%(warning_bg)s, %(alpha)s); }
-        .pill.error   { color: %(error_fg)s;   background: alpha(%(error_bg)s, %(alpha)s); }
-        .pill.neutral { color: @window_fg_color; background: alpha(@window_fg_color, 0.10); }
+        label.pill { border-radius: 999px; padding: 3px 9px; font-weight: 700; font-size: 0.86em; }
+        label.pill.success { color: %(success_fg)s; background: alpha(%(success_bg)s, %(alpha)s); }
+        label.pill.warning { color: %(warning_fg)s; background: alpha(%(warning_bg)s, %(alpha)s); }
+        label.pill.error   { color: %(error_fg)s;   background: alpha(%(error_bg)s, %(alpha)s); }
+        label.pill.neutral { color: @window_fg_color; background: alpha(@window_fg_color, 0.10); }
         .operation-box { padding: 12px; }
         .dim-small { opacity: 0.72; font-size: 0.92em; }
         """ % pills).encode()
@@ -2128,18 +2376,28 @@ class Window(Adw.ApplicationWindow):
 
     def _build_status(self, page):
         overview = Adw.PreferencesGroup(title="Status",
-                                        description="Read from `timecrate status`.")
+                                        description="Read from timecrate status.")
         page.add(overview)
         self.r_last = self._row(overview, "Last backup", "document-save-symbolic")
         self.r_cloud, self.p_cloud = self._pill_row(
             overview, "Backups on the remote", "folder-remote-symbolic")
         self.r_local = self._row(overview, "Local copies", "drive-harddisk-symbolic")
+        self.btn_prune_local = Gtk.Button(label="Prune…", valign=Gtk.Align.CENTER)
+        self.btn_prune_local.set_tooltip_text(
+            "Remove local archives that are already superseded on the remote")
+        self.btn_prune_local.connect("clicked", lambda *_: self.confirm_run(
+            ["local", "prune", "--yes"], "Remove stranded local archives?",
+            "Deletes local copies in staging only when a same-or-newer backup already exists on "
+            "the remote. Any unuploaded archive is kept.", "Remove"))
+        self.btn_prune_local.set_visible(False)
+        self.r_local.add_suffix(self.btn_prune_local)
         self.r_conf = self._row(overview, "Configuration", "document-properties-symbolic")
 
     def _build_crypto(self, page):
         crypto = Adw.PreferencesGroup(title="Encryption and key safety")
         page.add(crypto)
-        self.r_cipher = self._row(crypto, "Encryption", "channel-secure-symbolic")
+        self.r_cipher, self.p_cipher = self._pill_row(
+            crypto, "Encryption", "channel-secure-symbolic")
         self.r_key = self._row(crypto, "Key", "dialog-password-symbolic")
         self.r_escrow, self.p_escrow = self._pill_row(crypto, "Key escrow", "security-high-symbolic")
         self.r_drill, self.p_drill = self._pill_row(crypto, "Recovery drill", "emblem-ok-symbolic")
@@ -2189,7 +2447,11 @@ class Window(Adw.ApplicationWindow):
             "Fetches a real archive from the remote and proves the escrowed key alone can "
             "decrypt and authenticate it. This is the test of whether the backups are actually "
             "recoverable.", "Run Drill"))
-        for button in (self.btn_backup, self.btn_preview, self.btn_drill):
+        self.btn_cancel = Gtk.Button(label="Cancel")
+        self.btn_cancel.add_css_class("destructive-action")
+        self.btn_cancel.set_visible(False)
+        self.btn_cancel.connect("clicked", lambda *_: self._cancel_active())
+        for button in (self.btn_backup, self.btn_preview, self.btn_drill, self.btn_cancel):
             buttons.append(button)
         card.append(buttons)
         group.add(card)
@@ -2226,10 +2488,12 @@ class Window(Adw.ApplicationWindow):
         # and the terminal already does paging, searching and following properly.
         # NOT --no-pager: journalctl would print and exit, and the terminal would close before
         # anyone read it. The pager is the whole reason for opening a terminal.
-        for argv in (["gnome-terminal", "--", "journalctl", "-u", "timecrate-backup.service",
-                      "-u", "timecrate-drill.service", "-n", "500", "-e"],
-                     ["x-terminal-emulator", "-e",
-                      "journalctl -u timecrate-backup.service -u timecrate-drill.service -e"]):
+        jcmd = ["journalctl", "-u", "timecrate-backup.service",
+                "-u", "timecrate-drill.service", "-n", "500", "-e"]
+        for argv in (["ptyxis", "--"] + jcmd,
+                     ["kgx", "--"] + jcmd,
+                     ["gnome-terminal", "--"] + jcmd,
+                     ["x-terminal-emulator", "-e"] + jcmd):
             try:
                 Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE)
                 return
@@ -2261,6 +2525,10 @@ class Window(Adw.ApplicationWindow):
                 # green-light-that-lies this window keeps having to be talked out of
                 row.add_prefix(Gtk.Image.new_from_icon_name(
                     "emblem-ok-symbolic" if result == "PASSED" else "dialog-warning-symbolic"))
+            elif run.get("result") != "ok":
+                reason = run.get("reason") or "failed — check journal"
+                row = ActionRow(title="Backup failed — %s" % reason, subtitle=when)
+                row.add_prefix(Gtk.Image.new_from_icon_name("dialog-warning-symbolic"))
             else:
                 # size and duration are absent on anything written before 1.9.0: say so rather
                 # than render a confident 0 B
@@ -2269,9 +2537,7 @@ class Window(Adw.ApplicationWindow):
                 detail = "%s%s" % (size if run.get("bytes") else "size not recorded",
                                    " in %ss" % secs if secs else "")
                 row = ActionRow(title="Backup — %s" % detail, subtitle=when)
-                row.add_prefix(Gtk.Image.new_from_icon_name(
-                    "document-save-symbolic" if run.get("result") == "ok"
-                    else "dialog-warning-symbolic"))
+                row.add_prefix(Gtk.Image.new_from_icon_name("document-save-symbolic"))
             self.history_expander.add_row(row)
             self.history_rows.append(row)
 
@@ -2431,7 +2697,7 @@ class Window(Adw.ApplicationWindow):
             copyright="© 2026 Spencer Norton",
             version=self.status.get("version") or "unknown",
             comments="Encrypted off-site disaster-recovery backup.\n\nEverything this window does "
-                     "is carried out by the `timecrate` command, so a machine with no graphical "
+                     "is carried out by the timecrate command, so a machine with no graphical "
                      "session loses no capability.",
             website="https://github.com/spencernorton/timecrate",
             issue_url="https://github.com/spencernorton/timecrate/issues",
@@ -2451,8 +2717,8 @@ class Window(Adw.ApplicationWindow):
 
     def queue_privileged(self, args, on_finished=None):
         """Run a privileged command, or queue it if one is already running."""
-        if on_finished is not None:
-            self._privileged_done = on_finished
+        if on_finished is not None and on_finished not in self._queued_callbacks:
+            self._queued_callbacks.append(on_finished)
         if self.busy:
             self.pending_privileged.append(args)
         else:
@@ -2463,12 +2729,11 @@ class Window(Adw.ApplicationWindow):
     def _allowed_args(self, args):
         if args in (["backup"], ["backup", "--dry-run"], ["recovery-drill"]):
             return True
-        if args[:1] == ["restore"] and len(args) == 2:
-            return args[1] in self.kit_names
-        # restore --to-root overwrites /, so the kit still has to be one the remote actually
-        # listed; the typed confirmation is upstream of this, not a substitute for it.
-        if args[:1] == ["restore"] and len(args) == 3 and args[2] == "--to-root":
-            return args[1] in self.kit_names
+        if args[:1] == ["restore"] and len(args) >= 2 and args[1] in self.kit_names:
+            tail = args[2:]
+            # Explicit enumeration of permitted restore flag combinations (never --allow-unsigned).
+            return tail in ([], ["--force"], ["--to-root"], ["--to-root", "--yes"],
+                            ["--to-root", "--yes", "--force"])
         # break-glass <kit> <target>: both come from a file chooser, and both are re-checked
         # here because a path that vanished between choosing and running would otherwise be
         # handed to a root process.
@@ -2480,7 +2745,8 @@ class Window(Adw.ApplicationWindow):
             return (os.path.isfile(args[1]) and os.access(args[1], os.R_OK)
                     and os.path.isdir(args[2]) and os.access(args[2], os.R_OK)
                     and os.path.realpath(args[2]) != "/")
-        if args in (["escrow-confirm"], ["alerts", "test"], ["pause", "off"]):
+        if args in (["escrow-confirm"], ["alerts", "test"], ["pause", "off"],
+                    ["local", "prune", "--yes"], ["config", "pin-signer"]):
             return True
         # pause <N>[mhd]: a positive count within the engine's 30-day cap, nothing else.
         if args[:1] == ["pause"] and len(args) == 2:
@@ -2501,18 +2767,42 @@ class Window(Adw.ApplicationWindow):
         return False
 
     def _kind_for_args(self, args):
-        return "dry-run" if args == ["backup", "--dry-run"] else args[0]
+        if args == ["backup", "--dry-run"]:
+            return "dry-run"
+        if args[:1] == ["restore"] and "--to-root" in args:
+            return "restore-root"
+        if args[:2] == ["config", "pin-signer"]:
+            return "pin-signer"
+        return args[0]
 
     def _set_busy(self, on):
         self.busy = on
         for button in (self.btn_backup, self.btn_preview, self.btn_drill, self.refresh_button,
                        self.btn_verify_newest, self.btn_verify_all, self.btn_to_root,
-                       self.btn_break_glass):
+                       self.btn_break_glass, self.btn_prune_local):
             button.set_sensitive(not on)
+        self.btn_cancel.set_visible(on)
+        self.btn_cancel.set_sensitive(on)
         for row in self.kit_rows:
             row.set_busy(on)
         (self.header_spinner.start if on else self.header_spinner.stop)()
         (self.operation_spinner.start if on else self.operation_spinner.stop)()
+
+    def _cancel_active(self):
+        proc = self._active_proc
+        if proc is None:
+            return
+        self._cancelled = True
+        self.btn_cancel.set_sensitive(False)
+        self._set_operation(self._operation_name() if self.current_kind else "Stopping",
+                            "Stopping the running command…")
+        try:
+            proc.send_signal(signal.SIGTERM)
+        except Exception:
+            try:
+                proc.force_exit()
+            except Exception:
+                pass
 
     def _set_operation(self, title, step, fraction=None):
         self.operation_title.set_label(title)
@@ -2535,18 +2825,27 @@ class Window(Adw.ApplicationWindow):
     def confirm_restore(self, filename):
         if self.busy:
             return
+        is_older = bool(self.kit_names) and filename != self.kit_names[0]
+        cmd = ["restore", filename, "--force"] if is_older else ["restore", filename]
+        if is_older:
+            body = ("%s\n\nThis is an older point-in-time backup (not the newest). The archive "
+                    "will be fetched, its signature verified, then decrypted and extracted into a "
+                    "staging folder for you to inspect. Your running system will not be overwritten."
+                    % self._kit_display(filename))
+        else:
+            body = ("%s\n\nThe archive will be fetched, its signature verified, then decrypted and "
+                    "extracted into a staging folder for you to inspect. Your running system will "
+                    "not be overwritten." % self._kit_display(filename))
         dialog = Adw.AlertDialog(
-            heading="Restore this backup?",
-            body="%s\n\nThe archive will be fetched, its signature verified, then decrypted and "
-                 "extracted into a staging folder for you to inspect. Your running system will "
-                 "not be overwritten." % self._kit_display(filename))
+            heading="Restore an older backup?" if is_older else "Restore this backup?",
+            body=body)
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("restore", "Restore")
         dialog.set_response_appearance("restore", Adw.ResponseAppearance.SUGGESTED)
         dialog.set_default_response("restore")
         dialog.set_close_response("cancel")
         dialog.connect("response",
-                       lambda _d, resp: self.run(["restore", filename]) if resp == "restore" else None)
+                       lambda _d, resp: self.run(cmd) if resp == "restore" else None)
         dialog.present(self)
 
     def verify_newest(self):
@@ -2574,17 +2873,26 @@ class Window(Adw.ApplicationWindow):
             return
         self.last_error = ""
         self.warnings = []
+        self._cancelled = False
         self._set_busy(True)
         self._set_operation(title, "Fetching and checking — this reads the remote.", 0.05)
         self.banner.set_revealed(False)
         self.log_line("$ " + " ".join([TC] + args))
 
         def finished(ok, out):
+            self._active_proc = None
+            cancelled = self._cancelled
+            self._cancelled = False
             for line in out.splitlines():
                 self.log_line(line)
                 if "[timecrate][WARN]" in line:
                     self.warnings.append(self._clean(line))
             self._set_busy(False)
+            if cancelled:
+                self.progress.set_fraction(0.0)
+                self._set_operation("Cancelled", "Stopped by user.", 0.0)
+                self.toast("Cancelled")
+                return
             if ok:
                 self._set_operation(success, "Up to date.", 1.0)
                 self.toast(success)
@@ -2596,15 +2904,14 @@ class Window(Adw.ApplicationWindow):
                 self._set_banner(message)
                 self.log_expander.set_expanded(True)
                 self.toast("Failed")
-            # Same rule as a privileged run: a warning outranks the success banner. A verify that
-            # passed while also saying "checksum step SKIPPED" is not a clean verify.
-            if self.warnings:
+            # A warning outranks a SUCCESS banner, never a real failure banner.
+            if ok and self.warnings:
                 summary = self.warnings[0] if len(self.warnings) == 1 else \
                     "%s (and %d more in the log)" % (self.warnings[0], len(self.warnings) - 1)
                 self._set_banner("Warning: " + summary)
                 self.log_expander.set_expanded(True)
 
-        run_async([TC] + args, finished)
+        self._active_proc = run_async([TC] + args, finished)
 
     def confirm_restore_to_root(self):
         if self.busy:
@@ -2634,7 +2941,7 @@ class Window(Adw.ApplicationWindow):
             # Re-checked here and not only through the disabled button: a default response or an
             # accelerator must not be able to start this without the word being typed.
             if response == "go" and entry.get_text() == "RESTORE":
-                self.run(["restore", newest, "--to-root"])
+                self.run(["restore", newest, "--to-root", "--yes"])
 
         dialog.connect("response", responded)
         dialog.present(self)
@@ -2681,6 +2988,7 @@ class Window(Adw.ApplicationWindow):
         self.last_error = ""
         self.warnings = []
         self.staged_path = ""
+        self._cancelled = False
         self._set_busy(True)
         self._set_operation(self._operation_name(), "Waiting for administrator approval…", 0.02)
         self.banner.set_revealed(False)
@@ -2693,43 +3001,63 @@ class Window(Adw.ApplicationWindow):
             self.log_line("ERROR: " + exc.message)
             self._finish_action(False, exc.message)
             return
-        self._pump(Gio.DataInputStream.new(proc.get_stdout_pipe()), proc)
+        self._active_proc = proc
+        self._pump(proc.get_stdout_pipe(), proc)
 
     def _operation_name(self):
         return {
             "backup": "Backing up", "dry-run": "Previewing",
             "recovery-drill": "Running a recovery drill", "restore": "Restoring",
+            "restore-root": "Restoring over /", "local": "Pruning local copies",
             "schedule": "Updating the schedule", "escrow-confirm": "Recording the escrow",
             "paths": "Updating the backup list", "alerts": "Sending a test alert",
             "break-glass": "Break-glass recovery", "pause": "Updating the pause",
-            "config": "Pinning the account",
+            "config": "Pinning the account", "pin-signer": "Pinning the signing key",
         }.get(self.current_kind, "Working")
 
     def _operation_success(self):
-        return {
-            "backup": "Backup complete", "dry-run": "Preview complete",
-            "recovery-drill": "Recovery drill passed",
-            "restore": "Restore staged for inspection", "schedule": "Schedule updated",
-        }.get(self.current_kind, "Done")
+        return self._success_title(self.current_kind)
 
     def _pump(self, stream, proc):
-        def on_line(source, result):
-            try:
-                line, _length = source.read_line_finish_utf8(result)
-            except GLib.Error:
-                line = None
-            if line is None:
-                proc.wait_async(None, on_done)
-                return
+        buf = bytearray()
+
+        def flush_line(raw_line):
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r")
             self.log_line(line)
             self._handle_progress_line(line)
-            source.read_line_async(GLib.PRIORITY_DEFAULT, None, on_line)
+
+        def on_chunk(source, result):
+            try:
+                chunk = source.read_bytes_finish(result)
+                data = chunk.get_data() if chunk is not None else b""
+            except GLib.Error:
+                data = b""
+            if not data:
+                if buf:
+                    flush_line(bytes(buf))
+                    buf.clear()
+                proc.wait_async(None, on_done)
+                return
+            buf.extend(data)
+            while True:
+                nl = buf.find(b"\n")
+                if nl < 0:
+                    break
+                flush_line(bytes(buf[:nl]))
+                del buf[:nl + 1]
+            source.read_bytes_async(4096, GLib.PRIORITY_DEFAULT, None, on_chunk)
 
         def on_done(process, result):
+            self._active_proc = None
+            cancelled = self._cancelled
+            self._cancelled = False
             try:
                 process.wait_finish(result)
             except GLib.Error as exc:
                 self._finish_action(False, self.last_error or exc.message)
+                return
+            if cancelled:
+                self._finish_action(None, "Stopped by user.")
                 return
             status = process.get_exit_status() if process.get_if_exited() else -1
             # pkexec's own codes, not the tool's. "failed: code 126" for a dismissed password
@@ -2742,7 +3070,7 @@ class Window(Adw.ApplicationWindow):
                 return
             self._finish_action(status == 0 and not self.last_error, self.last_error)
 
-        stream.read_line_async(GLib.PRIORITY_DEFAULT, None, on_line)
+        stream.read_bytes_async(4096, GLib.PRIORITY_DEFAULT, None, on_chunk)
 
     def _handle_progress_line(self, line):
         if "[timecrate][ERROR]" in line:
@@ -2765,10 +3093,18 @@ class Window(Adw.ApplicationWindow):
                 self._set_operation(self._operation_name(), label, fraction)
                 return
 
+    def _copy_staged_path(self, staged):
+        display = Gdk.Display.get_default()
+        if display is not None:
+            display.get_clipboard().set(staged)
+        self.toast("Path copied — inspect as root")
+
     def _finish_action(self, ok, error):
         self._set_busy(False)
         kind, staged = self.current_kind, self.staged_path
         self.current_kind = None
+        banner_btn_label = None
+        banner_btn_cb = None
 
         if ok is None:  # cancelled: neither a success nor a failure
             self.progress.set_fraction(0.0)
@@ -2779,9 +3115,25 @@ class Window(Adw.ApplicationWindow):
             detail = "Extracted to %s" % staged if kind == "restore" and staged else "Up to date."
             self._set_operation(self._success_title(kind), detail, 1.0)
             self.toast(self._success_title(kind))
+            if kind == "dry-run":
+                self.log_expander.set_expanded(True)
             if kind == "restore" and staged:
-                self._set_banner("Restored to %s" % staged, "Show Folder",
-                                 lambda: Gio.AppInfo.launch_default_for_uri("file://" + staged, None))
+                if os.access(staged, os.R_OK | os.X_OK):
+                    uri = Gio.File.new_for_path(staged).get_uri()
+                    banner_btn_label = "Show Folder"
+
+                    def open_staged(u=uri):
+                        Gio.AppInfo.launch_default_for_uri(u, None)
+
+                    banner_btn_cb = open_staged
+                else:
+                    banner_btn_label = "Copy Path"
+
+                    def copy_staged(p=staged):
+                        self._copy_staged_path(p)
+
+                    banner_btn_cb = copy_staged
+                self._set_banner("Restored to %s" % staged, banner_btn_label, banner_btn_cb)
             else:
                 self._set_banner(self._success_title(kind))
         else:
@@ -2791,29 +3143,32 @@ class Window(Adw.ApplicationWindow):
             self.log_expander.set_expanded(True)
             self.toast("Failed")
 
-        # A warning outranks a success banner: an `ok` backup that also said DRILL STALE or
-        # "include entry missing on disk" is exactly the run you must not walk away from.
-        if self.warnings:
+        # A warning outranks a SUCCESS banner (preserving any Show Folder / Copy Path button),
+        # but must NEVER overwrite a real failure banner.
+        if ok and self.warnings:
             summary = self.warnings[0] if len(self.warnings) == 1 else \
                 "%s (and %d more in the log)" % (self.warnings[0], len(self.warnings) - 1)
-            self._set_banner("Warning: " + summary)
+            self._set_banner("Warning: " + summary, banner_btn_label, banner_btn_cb)
             self.log_expander.set_expanded(True)
 
         self.refresh()
         if self.pending_privileged:
             self.run(self.pending_privileged.pop(0))
-        elif self._privileged_done is not None:
+        elif self._queued_callbacks:
             # Only once the queue is drained: a dialog that reloaded after each queued command
             # would show a half-applied list.
-            done, self._privileged_done = self._privileged_done, None
-            done()
+            callbacks, self._queued_callbacks = self._queued_callbacks, []
+            for done in callbacks:
+                done()
 
     def _success_title(self, kind):
         return {
             "backup": "Backup complete", "dry-run": "Preview complete",
             "recovery-drill": "Recovery drill passed",
-            "restore": "Restore staged for inspection", "schedule": "Schedule updated",
+            "restore": "Restore staged for inspection", "restore-root": "Restored over /",
+            "local": "Local copies pruned", "schedule": "Schedule updated",
             "pause": "Pause updated", "config": "Account pinned",
+            "pin-signer": "Signing key pinned",
         }.get(kind, "Done")
 
     def _clean(self, line):
@@ -2903,7 +3258,7 @@ class Window(Adw.ApplicationWindow):
             for row in (self.r_last, self.r_cloud, self.r_local, self.r_conf,
                         self.r_cipher, self.r_key, self.r_escrow, self.r_drill):
                 row.set_subtitle("unknown")
-            for pill in (self.p_cloud, self.p_escrow, self.p_drill):
+            for pill in (self.p_cloud, self.p_cipher, self.p_escrow, self.p_drill):
                 self._set_pill(pill, "UNKNOWN", "neutral")
             return
         try:
@@ -2914,9 +3269,15 @@ class Window(Adw.ApplicationWindow):
             return
 
         self.status = data
-        # A paused machine that looks healthy is the failure to avoid, so this sits above
-        # everything else and stays until the pause is gone. A missing key (an older engine) is
-        # taken as pinned: nothing can be said about what it did not report.
+        # Persistent banners: a failed last backup, a pause, or an unpinned nightly account must
+        # stay visible above everything else instead of hiding behind an old green timestamp.
+        lfail = data.get("last_failure") or ""
+        lfail_at = (data.get("last_failure_at") or "")[:19].replace("T", " ")
+        if lfail:
+            when_s = (" (%s)" % lfail_at) if lfail_at else ""
+            self.fail_banner.set_title("Last backup failed%s: %s" % (when_s, lfail))
+        self.fail_banner.set_revealed(bool(lfail))
+
         paused = data.get("paused_until") or ""
         self.pause_banner.set_title("Scheduled backups are paused until %s. Nothing runs on its "
                                     "own until then." % paused[:19].replace("T", " "))
@@ -2954,24 +3315,52 @@ class Window(Adw.ApplicationWindow):
             "none kept here — the archive is pruned after a verified upload" if not local
             else "%d kept in %s — expected only if an upload failed"
                  % (local, data.get("staging") or "the staging folder"))
+        self.btn_prune_local.set_visible(bool(local))
 
         sources = data.get("conf_sources") or []
         self.r_conf.set_subtitle(", ".join(sources) if sources
                                  else "built-in defaults only — nothing is configured")
 
-        self.r_cipher.set_subtitle(data.get("cipher") or "not reported")
+        crypto_mode = data.get("crypto") or "classic"
+        if crypto_mode == "hybrid-mceliece":
+            self.r_cipher.set_subtitle(
+                "PQ2 Dual-KEM — ML-KEM-1024 + Classic McEliece + SLH-DSA + AES-256-GCM")
+            self._set_pill(self.p_cipher, "DUAL-KEM PQ2", "success")
+        elif crypto_mode == "hybrid":
+            self.r_cipher.set_subtitle("PQ2 Hybrid — ML-KEM-1024 + SLH-DSA + AES-256-GCM")
+            self._set_pill(self.p_cipher, "PQ2 HYBRID", "success")
+        elif crypto_mode == "hybrid-pq1":
+            self.r_cipher.set_subtitle("PQ1 Legacy Hybrid — ML-KEM-1024 + RSA-4096 + AES-256")
+            self._set_pill(self.p_cipher, "PQ1 LEGACY", "warning")
+        else:
+            self.r_cipher.set_subtitle(data.get("cipher") or "not reported")
+            self._set_pill(self.p_cipher, "CLASSIC", "neutral")
+
         fpr = data.get("key_fpr") or ""
-        self.r_key.set_subtitle("%s — %s" % (
+        pq_fpr = data.get("pq_fpr") or ""
+        key_text = "%s — %s" % (
             data.get("keytype") or "not reported",
-            (fpr[:24] + "…") if len(fpr) > 24 else (fpr or "fingerprint missing")))
+            (fpr[:24] + "…") if len(fpr) > 24 else (fpr or "fingerprint missing"))
+        if pq_fpr:
+            key_text += " · PQ %s…" % pq_fpr[:12]
+        self.r_key.set_subtitle(key_text)
 
         # Only claim what was actually proven. This used to assert a specific three-way escrow
         # on the strength of any drill passing — including one that read the key off the very
         # machine whose loss the escrow exists to survive.
+        esc_state = data.get("escrow_state") or ""
         if data.get("escrow_confirmed"):
-            self.r_escrow.set_subtitle("Marked as escrowed after a passing drill. Check that your "
+            self.r_escrow.set_subtitle("Marked as escrowed for this key. Check that your "
                                        "off-machine copies are still where you think they are.")
             self._set_pill(self.p_escrow, "CONFIRMED", "success")
+        elif esc_state == "stale":
+            self.r_escrow.set_subtitle("Escrow record is for a different key. Export a fresh "
+                                       "recovery sheet and re-confirm in Keys.")
+            self._set_pill(self.p_escrow, "STALE", "error")
+        elif esc_state == "unknown":
+            self.r_escrow.set_subtitle("Confirmed by an older version that did not record which "
+                                       "key or when. Re-confirm in Keys.")
+            self._set_pill(self.p_escrow, "UNVERIFIED", "warning")
         else:
             self.r_escrow.set_subtitle("Not confirmed. If this key is lost the backups cannot be "
                                        "read by anyone, including you.")
@@ -2994,7 +3383,7 @@ class Window(Adw.ApplicationWindow):
             detail = self._clean(out.strip().splitlines()[-1]) if out.strip() else ""
             self.kit_error.set_description(
                 GLib.markup_escape_text(detail) + "\n\nNothing can be restored from here until this is fixed. "
-                         "Check the remote with `timecrate config`.")
+                         "Check the remote with timecrate config.")
             self.kit_stack.set_visible_child_name("error")
             return
 

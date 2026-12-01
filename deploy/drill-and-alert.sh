@@ -32,17 +32,41 @@ for _v in $(compgen -v | grep '^TIMECRATE_' || true); do
 done
 TC_USER="${TIMECRATE_USER:-$(id -un)}"
 USER_HOME="$(getent passwd "$TC_USER" | cut -d: -f6)"
-SEC="${TIMECRATE_CONF:-$USER_HOME/.config/timecrate}/timecrate-secret.asc"
+CONF_DIR="${TIMECRATE_CONF:-$USER_HOME/.config/timecrate}"
+SEC="$CONF_DIR/timecrate-secret.asc"
+PQ_SEC="${TIMECRATE_PQ_SECRET:-$CONF_DIR/pq-secret.pem}"
 
-TMPKEY=""
-cleanup(){ [ -n "$TMPKEY" ] && rm -f -- "$TMPKEY"; }
+# Drop privileges without sudo (so timecrate-drill.service can enforce NoNewPrivileges=true)
+# and strip root-only /etc/timecrate.env secrets before running as $TC_USER.
+_TC_ASUSER_DROP=()
+if [ "$(id -u)" = 0 ] && [ "$TC_USER" != root ]; then
+  while IFS= read -r _v; do
+    case "$_v" in ''|PWD|OLDPWD|SHLVL|_|PATH) ;; *) _TC_ASUSER_DROP+=(-u "$_v");; esac
+  done < <(env -i bash -c 'set -a; . "$1" >/dev/null 2>&1; compgen -e' _ /etc/timecrate.env 2>/dev/null || true)
+fi
+asuser(){
+  if [ "$(id -u)" = 0 ] && [ "$TC_USER" != root ]; then
+    setpriv --reuid "$(id -u "$TC_USER")" --regid "$(id -g "$TC_USER")" --init-groups --inh-caps=-all -- \
+      env "${_TC_ASUSER_DROP[@]}" HOME="$USER_HOME" USER="$TC_USER" LOGNAME="$TC_USER" "$@"
+  else
+    "$@"
+  fi
+}
+ssh_sq(){ printf "'%s'" "${1//\'/\'\\\'\'}"; }
+
+TMPKEY="" TMPPQKEY="" LOGTMP=""
+cleanup(){
+  [ -n "$TMPKEY" ] && rm -f -- "$TMPKEY"
+  [ -n "$TMPPQKEY" ] && rm -f -- "$TMPPQKEY"
+  [ -n "$LOGTMP" ] && rm -f -- "$LOGTMP"
+}
 trap cleanup EXIT
 trap 'exit 130' INT TERM   # EXIT trap does not fire on untrapped signals -- a ^C'd manual run must still purge the fetched key
 
 critical=""; warning=""
-KEYFILE=""
+KEYFILE=""; PQKEYFILE=""
 if [ -n "${TIMECRATE_ESCROW_KEY_CMD:-}" ]; then
-  TMPKEY="$(mktemp)"        # 0600: this is the disaster-recovery master key
+  TMPKEY="$(mktemp)"; chmod 600 "$TMPKEY"        # 0600: this is the disaster-recovery master key
   "$TIMECRATE_ESCROW_KEY_CMD" > "$TMPKEY" 2>/dev/null || true
   if grep -q 'BEGIN PGP PRIVATE KEY BLOCK' "$TMPKEY" 2>/dev/null; then
     KEYFILE="$TMPKEY"
@@ -52,44 +76,61 @@ if [ -n "${TIMECRATE_ESCROW_KEY_CMD:-}" ]; then
     warning="the off-box escrow key could not be fetched (TIMECRATE_ESCROW_KEY_CMD), so this drill used the on-box copy"
   fi
 fi
+if [ -n "${TIMECRATE_PQ_ESCROW_KEY_CMD:-}" ]; then
+  TMPPQKEY="$(mktemp)"; chmod 600 "$TMPPQKEY"
+  "$TIMECRATE_PQ_ESCROW_KEY_CMD" > "$TMPPQKEY" 2>/dev/null || true
+  if grep -q 'BEGIN PRIVATE KEY' "$TMPPQKEY" 2>/dev/null; then
+    PQKEYFILE="$TMPPQKEY"
+    echo "[drill] using the OFF-box PQ escrow key (TIMECRATE_PQ_ESCROW_KEY_CMD)"
+  else
+    echo "[drill] TIMECRATE_PQ_ESCROW_KEY_CMD returned no PQ secret key — falling back to on-box PQ secret"
+    warning="${warning:+$warning; }the off-box PQ escrow key could not be fetched (TIMECRATE_PQ_ESCROW_KEY_CMD)"
+  fi
+fi
 
-OUT="$("$TC" recovery-drill ${KEYFILE:+"$KEYFILE"} 2>&1)"; RC=$?
-printf '%s\n' "$OUT"
+LOGTMP="$(mktemp)"
+DRILL_ARGS=()
+[ -n "$PQKEYFILE" ] && DRILL_ARGS+=(--pq-key "$PQKEYFILE")
+[ -n "$KEYFILE" ] && DRILL_ARGS+=("$KEYFILE")
+"$TC" recovery-drill "${DRILL_ARGS[@]}" 2>&1 | tee "$LOGTMP"
+RC="${PIPESTATUS[0]}"
 
-# The drill proves the NEWEST kit with the escrowed key, then sweeps every other kit on the remote
-# -- fetch, decrypt, signature, archive listing -- because GFS retention holds kits for up to three
-# years and the one you reach for in a real disaster is whichever predates the damage. Its last
-# line says which of the two failed.
-if ! { [ "$RC" -eq 0 ] && printf '%s' "$OUT" | grep -q 'RECOVERY DRILL PASSED'; }; then
-  why="$(printf '%s' "$OUT" | sed -n 's/.*RECOVERY DRILL FAILED — \(.*\)\. FIX ESCROW.*/\1/p' | tail -1 | cut -c1-500)"
+if ! { [ "$RC" -eq 0 ] && grep -q 'RECOVERY DRILL PASSED' "$LOGTMP"; }; then
+  why="$(sed -n 's/.*RECOVERY DRILL FAILED — \(.*\)\. FIX ESCROW.*/\1/p' "$LOGTMP" | tail -1 | cut -c1-500)"
   critical="the drill FAILED — ${why:-the latest cloud kit did not decrypt and verify}"
 fi
-printf '%s' "$OUT" | grep -q 'DRILL STALE' \
+grep -q 'DRILL STALE' "$LOGTMP" \
   && critical="${critical:+$critical; }the newest cloud kit is STALE (daily backups may have stopped)"
-
-# No second pass over the archive here. This used to run `verify --all` after the drill, which
-# fetched and decrypted every kit a second time: with long retention that is the whole archive
-# downloaded twice a month, under a one-hour limit it would in time stop fitting in. The drill's
-# own sweep now checks the archive listing too, so one download per kit covers both.
 
 # Off-box escrow survival: a wipe destroys the on-box key; verify a wipe-surviving copy still
 # matches. Skipped on a hardened box (no on-box file left to compare against — the drill above
 # already proved the off-box copy instead).
-# Target and identity come from the config file (TIMECRATE_ESCROW_SSH*), the same values
-# `timecrate harden` checks before it shreds the on-box key. Unset = this check is skipped.
-if [ -f "$SEC" ] && [ -n "${TIMECRATE_ESCROW_SSH:-}" ]; then
+if asuser test -f "$SEC" && [ -n "${TIMECRATE_ESCROW_SSH:-}" ]; then
   ESC_PATH="${TIMECRATE_ESCROW_SSH_PATH:-.timecrate/timecrate-secret.asc}"
-  src="$(sudo -u "$TC_USER" sha256sum "$SEC" 2>/dev/null | cut -d' ' -f1)"   # the account's file, read as the account
+  ESC_Q="$(ssh_sq "$ESC_PATH")"
+  src="$(asuser sha256sum "$SEC" 2>/dev/null | cut -d' ' -f1 || true)"
   idargs=(); [ -n "${TIMECRATE_ESCROW_SSH_KEY:-}" ] && idargs=(-i "$TIMECRATE_ESCROW_SSH_KEY")
-  off="$(timeout 15 sudo -u "$TC_USER" ssh "${idargs[@]}" -o BatchMode=yes -o ConnectTimeout=8 \
+  off="$(timeout 15 asuser ssh "${idargs[@]}" -o BatchMode=yes -o ConnectTimeout=8 \
           "$TIMECRATE_ESCROW_SSH" \
-          "if [ -f '$ESC_PATH' ]; then sha256sum '$ESC_PATH' | cut -d' ' -f1; else echo MISSING; fi" \
-          2>/dev/null)"
-  if [ -z "$off" ]; then
-    # unreachable is NOT divergence — a sleeping laptop must not page as critical
+          "if [ -f $ESC_Q ]; then sha256sum $ESC_Q | cut -d' ' -f1; else echo MISSING; fi" \
+          2>/dev/null || true)"
+  if [ -z "$src" ]; then
+    warning="${warning:+$warning; }could not hash local escrow file $SEC to compare with $TIMECRATE_ESCROW_SSH"
+  elif [ -z "$off" ]; then
     warning="${warning:+$warning; }$TIMECRATE_ESCROW_SSH unreachable — could not verify the off-box escrow copy this run"
-  elif [ "$off" = "MISSING" ] || { [ -n "$src" ] && [ "$off" != "$src" ]; }; then
+  elif [ "$off" = "MISSING" ] || [ "$off" != "$src" ]; then
     critical="${critical:+$critical; }the off-box escrow copy on $TIMECRATE_ESCROW_SSH is missing or no longer matches — wiped-OS recovery is at risk"
+  fi
+  if asuser test -f "$PQ_SEC" && [ -n "${TIMECRATE_ESCROW_SSH_PQ_PATH:-}" ]; then
+    PQ_Q="$(ssh_sq "$TIMECRATE_ESCROW_SSH_PQ_PATH")"
+    psrc="$(asuser sha256sum "$PQ_SEC" 2>/dev/null | cut -d' ' -f1 || true)"
+    poff="$(timeout 15 asuser ssh "${idargs[@]}" -o BatchMode=yes -o ConnectTimeout=8 \
+            "$TIMECRATE_ESCROW_SSH" \
+            "if [ -f $PQ_Q ]; then sha256sum $PQ_Q | cut -d' ' -f1; else echo MISSING; fi" \
+            2>/dev/null || true)"
+    if [ -n "$psrc" ] && [ -n "$poff" ] && { [ "$poff" = "MISSING" ] || [ "$poff" != "$psrc" ]; }; then
+      critical="${critical:+$critical; }the off-box PQ escrow copy on $TIMECRATE_ESCROW_SSH is missing or no longer matches"
+    fi
   fi
 fi
 
@@ -98,6 +139,6 @@ if [ -n "$critical" ]; then SEV=critical; PROBLEM="$critical${warning:+; $warnin
 else SEV=warn; PROBLEM="$warning"; WHAT=warning; fi
 
 printf 'Timecrate monthly check on %s: %s. Investigate the drill, the key escrow, the cloud kit or rclone.\n\n%s\n' \
-  "$HOST" "$PROBLEM" "$(printf '%s' "$OUT" | tail -4)" \
+  "$HOST" "$PROBLEM" "$(tail -12 "$LOGTMP")" \
   | "$HERE/alert.sh" "$SEV" "Timecrate recovery drill $WHAT on $HOST" drill
 if [ "$SEV" = critical ]; then exit 1; else exit 0; fi

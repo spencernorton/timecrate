@@ -17,11 +17,42 @@ and `tar` — plus the escrowed secret key. Nothing from this project has to be 
 - **The signing public key**: `timecrate-signing-public.asc`, which proves the kit is yours. It is
   on the escrow sheet, with its fingerprint.
 
-## 0b. PQ-wrapped kits (TIMECRATE_CRYPTO=hybrid, 3.1.0+)
+## 1. Check integrity (BEFORE unwrapping)
 
-A hybrid kit's first line starts with `TIMECRATE-PQ1`. It is the signed kit below wrapped in
-one more envelope, and it needs the PQ secret key from the escrow sheet (`pq-secret.pem`)
-plus OpenSSL 3.5+ before any of the GPG steps:
+Verify the downloaded file against its `.sha256` sidecar first — the checksum covers the outer
+archive file as stored on the remote (whether classic, PQ1, or PQ2):
+
+```sh
+sha256sum -c timecrate-<ts>.tar.zst.gpg.sha256    # must print: OK
+```
+
+The checksum only catches damage in transit. The signature verification below is the proof.
+
+## 1b. Post-quantum wrapped kits (`TIMECRATE-PQ2` / `TIMECRATE-PQ1`)
+
+Inspect line 1 of the kit (`head -c 14 KIT`). Classic kits skip this section entirely.
+
+### `TIMECRATE-PQ2` (3.3.0+, streaming AEAD + SLH-DSA + optional Classic McEliece)
+
+Unwrap with `pq-envelope.py` (shipped in `/usr/libexec/timecrate/pq-envelope.py` and in every
+release repository; requires only `python3` and OpenSSL 3.5+ `libcrypto.so.3`, plus `mceliece` or
+`python3-mceliece` if the kit also used Classic McEliece):
+
+```sh
+python3 /usr/libexec/timecrate/pq-envelope.py unwrap \
+  --input timecrate-<ts>.tar.zst.gpg \
+  --output inner.gpg \
+  --ml-kem-secret pq-secret.pem \
+  --sig-public pq-sign-public.pem          # omit only if the kit is unsigned
+  # add --mceliece-secret mceliece-secret.pem if hybrid-mceliece was enabled
+```
+
+`pq-envelope.py` verifies the outer `SLH-DSA-SHA2-256f` post-quantum signature and every chunk's
+AES-256-GCM tag before writing `inner.gpg`. Continue at step 2 with `inner.gpg`.
+
+### `TIMECRATE-PQ1` (3.1.0–3.2.x legacy hybrid format)
+
+Unwrap with `openssl` 3.5+ and `gpg`:
 
 ```sh
 head -n1 KIT | cut -d' ' -f4 | base64 -d > kem.ct
@@ -30,23 +61,14 @@ od -An -tx1 -v kem.ss | tr -d ' \n' > kem.pass
 tail -n +2 KIT | gpg --batch --pinentry-mode loopback --passphrase-file kem.pass -d -o inner.gpg
 ```
 
-`inner.gpg` is now the ordinary signed kit: continue at step 1 with it. Classic kits (no
-`TIMECRATE-PQ1` first line) skip this section entirely.
+`inner.gpg` is now the ordinary signed GPG kit: continue at step 2 with it.
 
-## 1. Import the keys
+## 2. Import the GPG keys
 
 ```sh
 gpg --import timecrate-secret.asc            # decryption
 gpg --import timecrate-signing-public.asc    # authentication
 ```
-
-## 2. Check integrity
-
-```sh
-sha256sum -c timecrate-<ts>.tar.zst.gpg.sha256    # must print: OK
-```
-
-The checksum only catches damage in transit. The signature in the next step is the proof.
 
 ## 3. Decrypt, verify the signature, then extract
 

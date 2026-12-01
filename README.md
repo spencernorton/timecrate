@@ -55,10 +55,15 @@ steps are on a printable sheet together with the key ([BREAK-GLASS.md](docs/BREA
 Since 3.1.0 the sheet also downloads as a PDF, and Google Drive is a direct sign-in
 destination (`remote connect --provider drive`, with the folder picked in the window).
 
-**Post-quantum hybrid kits (3.1.0).** With `TIMECRATE_CRYPTO=hybrid`, each new kit is the
-ordinary signed GPG kit wrapped in an ML-KEM-1024 envelope (OpenSSL), so breaking RSA-4096
-one day still does not open it. Opening a hybrid kit needs both secret keys; both are on the
-escrow sheet, and classic kits — including every kit already on a remote — stay readable.
+**Post-quantum hybrid kits (`TIMECRATE-PQ2`, 3.3.0).** With `TIMECRATE_CRYPTO=hybrid`, each new kit
+is the ordinary signed GPG kit wrapped inline in a streaming post-quantum authenticated envelope:
+`ML-KEM-1024` + HKDF-SHA512 + chunked AES-256-GCM AEAD (binding the full header as AAD) + a
+standalone hash-based `SLH-DSA-SHA2-256f` post-quantum signature verified before decapsulation —
+using only standard system OpenSSL 3.5+ and `libcrypto`. With optional `mceliece` /
+`python3-mceliece` packages installed, `TIMECRATE_CRYPTO=hybrid-mceliece` combines lattice
+(`ML-KEM-1024`) and code-based (`Classic-McEliece-6960119`) KEMs in one envelope for
+algorithm-family diversity. All recovery keys ride on the escrow sheet, and classic and legacy
+`TIMECRATE-PQ1` kits stay readable in every posture.
 
 **It proves itself on a schedule.** A monthly drill imports only the escrowed key into an empty
 keyring and decrypts a real kit from the remote, then authenticates every other kit there. A

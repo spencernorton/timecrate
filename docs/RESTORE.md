@@ -16,8 +16,13 @@ would leave every kit on the remote encrypted to a key that no longer exists any
 ```sh
 timecrate keys                                   # what, if anything, this machine holds
 timecrate import-key timecrate-secret.asc \
-    --signing-pub timecrate-signing-public.asc   # both are on the escrow sheet
-timecrate verify-key                             # can THIS machine read the newest kit?
+    --signing-pub timecrate-signing-public.asc \
+    --pq-key pq-secret.pem \
+    --pq-signing-pub pq-sign-public.pem          # all are on the escrow sheet (omit PQ flags for classic kits)
+# If hybrid-mceliece was enabled, also import:
+#   timecrate pq import mceliece-secret.pem
+timecrate verify-key                             # can THIS machine read the newest kit? (works on classic, PQ1 & PQ2)
+sudo timecrate config pin-signer                 # pin signing fingerprints in root-owned /etc/timecrate/signer.pin
 ```
 
 `import-key` checks the file in a throwaway keyring before it touches the real one: a public-only
