@@ -4,6 +4,8 @@ All notable changes to Timecrate are documented here.
 
 ## Unreleased
 
+- `timecrate` and `timecrate-gui` recommend `norvi-archive-keyring`, and the package names NorviTech as its maintainer.
+
 ## 3.4.0 — 2026-12-01
 
 - **Interactive Backup Calendar main page (`timecrate-gui`).** Replaced the two non-actionable
