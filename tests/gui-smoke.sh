@@ -62,11 +62,11 @@ case "$1 $2" in
  "last_backup_bytes":"18874368","previous_backup_bytes":"9437184"}
 J
     ;;
-  # oldest first, as the engine prints it: two kits written before 3.0.0 (the previous name),
-  # then a new one. The third kit is double the second: the deviation marker is the reason sizes
-  # are here at all.
-  "list --long") printf '9437184\t2026-07-27 03:00:11\ttimemachine-2026-07-27_03-00-11.tar.zst.gpg\n9437184\t2026-07-28 03:00:42\ttimemachine-2026-07-28_03-00-42.tar.zst.gpg\n18874368\t2026-07-29 03:10:50\ttimecrate-2026-07-29_03-10-50.tar.zst.gpg\n' ;;
-  "list "*|"list") printf 'timemachine-2026-07-27_03-00-11.tar.zst.gpg\ntimemachine-2026-07-28_03-00-42.tar.zst.gpg\ntimecrate-2026-07-29_03-10-50.tar.zst.gpg\n' ;;
+  # oldest first, as the engine prints it: two legacy kits (pre-3.0 timemachine + .gpg),
+  # then a new 3.5.0 Full-PQE .tar.zst.pq kit. The third kit is double the second: the deviation
+  # marker is the reason sizes are here at all.
+  "list --long") printf '9437184\t2026-07-27 03:00:11\ttimemachine-2026-07-27_03-00-11.tar.zst.gpg\n9437184\t2026-07-28 03:00:42\ttimemachine-2026-07-28_03-00-42.tar.zst.gpg\n18874368\t2026-07-29 03:10:50\ttimecrate-2026-07-29_03-10-50.tar.zst.pq\n' ;;
+  "list "*|"list") printf 'timemachine-2026-07-27_03-00-11.tar.zst.gpg\ntimemachine-2026-07-28_03-00-42.tar.zst.gpg\ntimecrate-2026-07-29_03-10-50.tar.zst.pq\n' ;;
   "schedule "*|"schedule")
     if [ -n "${TC_STUB_CUSTOM:-}" ]; then
       # a valid OnCalendar the window offers no preset for -- displaying this as "Daily" would be
@@ -113,7 +113,7 @@ J
       printf '{"encryption_fpr":"AAAA1111BBBB2222CCCC3333DDDD4444EEEE5555","encryption_secret_present":false,"signing_fpr":"9999888877776666555544443333222211110000","signing_secret_present":true,"signing_public_present":true,"escrow_state":"confirmed","escrow_fpr":"0000000000000000000000000000000000000000","escrow_when":"2026-01-01T00:00:00-06:00","escrow_file_on_box":true}\n'
     fi ;;
   "pq status")
-    printf '{"supported":true,"format":"pq2","ml_kem":true,"slh_dsa":true,"mceliece":false,"aead":true,"crypto":"classic"}\n' ;;
+    printf '{"supported":true,"format":"pq3","pq3":true,"ml_kem":true,"slh_dsa":true,"mceliece":false,"aead":true,"crypto":"classic"}\n' ;;
   *) echo "stub: unhandled '$*'" >&2; exit 2 ;;
 esac
 STUB
@@ -180,8 +180,11 @@ class Probe(Adw.Application):
                     # sizes: the rows are newest-first, so row 0 is the 18 MB kit
                     if "18.0 MB" not in win.kit_rows[0].get_title():
                         failures.append("kit row shows no size: %r" % win.kit_rows[0].get_title())
-                    if not win.kit_names[0].endswith(".tar.zst.gpg"):
+                    if not win.kit_names[0].endswith(".tar.zst.pq"):
                         failures.append("kit_names picked up a column, not a filename: %r"
+                                        % win.kit_names[0])
+                    if win._kit_display(win.kit_names[0]) == win.kit_names[0]:
+                        failures.append("Full-PQE .tar.zst.pq kit is not shown by its date: %r"
                                         % win.kit_names[0])
                     # a kit written before 3.0.0 is a kit like any other: dated, restorable
                     old = "timemachine-2026-07-27_03-00-11.tar.zst.gpg"
@@ -254,10 +257,13 @@ class Probe(Adw.Application):
                         failures.append("encrypt-only machine got no 'cannot restore here' hint")
                     if kp.btn_export.get_sensitive():
                         failures.append("export offered on a box whose secret key is gone")
-                    # the stub predates the PQ key: classic posture, no PQ pill, PDF offered
-                    if kp.crypto_row.get_selected() != 0:
-                        failures.append("crypto combo is %d for a classic machine"
-                                        % kp.crypto_row.get_selected())
+                    # the stub predates the PQ key: legacy classic posture surfaces migration prompt,
+                    # crypto combo offers only Full PQE options, no PQ pill, PDF offered
+                    if kp.crypto_row.get_model().get_n_items() != 2:
+                        failures.append("crypto combo has %d items, expected 2 Full-PQE options"
+                                        % kp.crypto_row.get_model().get_n_items())
+                    if not kp.legacy_crypto_row.get_visible():
+                        failures.append("legacy classic machine did not show the Switch to Full PQE row")
                     if kp.p_pq.get_label() != "NOT SET UP":
                         failures.append("pq pill is %r with no PQ key" % kp.p_pq.get_label())
                     if not kp.btn_sheet_pdf.get_sensitive():
@@ -267,7 +273,7 @@ class Probe(Adw.Application):
                     # nothing that could carry key material may reach the activity pane
                     buf = win.logview.get_buffer()
                     pane = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
-                    for secret in ("BEGIN PGP PRIVATE", "access_token", "refresh_token"):
+                    for secret in ("BEGIN PGP PRIVATE", "BEGIN PRIVATE KEY", "access_token", "refresh_token"):
                         if secret in pane:
                             failures.append("activity pane contains %r" % secret)
                     state["phase"] = 34
@@ -1283,35 +1289,83 @@ class Probe(Adw.Application):
                 yield
             base = dict(win.status)
 
-            # 1. Persistent failure/drill/escrow/local banners + PQ2 idle summary + calendar failed-day styling
+            # 1. Persistent failure/drill/escrow/local banners + Full-PQE & legacy idle summaries + calendar failed-day styling
             win._on_status(True, json.dumps(dict(
                 base, last_failure="staged size 9999 MB exceeds MAX_MB 2000 MB",
-                last_failure_at="2026-12-01T03:00:00-07:00", crypto="hybrid",
+                last_failure_at="2026-12-01T03:00:00-07:00", crypto="pq",
                 drill_last="2026-12-01 FAILED",
                 escrow_confirmed=False, escrow_state="stale", local_kits=1)))
             check(win.fail_banner.get_revealed() and "MAX_MB" in win.fail_banner.get_title(),
                   "fail_banner did not show last_failure: %r" % win.fail_banner.get_title())
             check(win.drill_banner.get_revealed(), "drill_banner hidden on FAILED drill")
-            check("PQ2 Hybrid" in win.operation_step.get_label(),
-                  "idle summary was %r for hybrid" % win.operation_step.get_label())
+            check("Full PQE" in win.operation_step.get_label() and "Legacy" not in win.operation_step.get_label(),
+                  "idle summary was %r for pq" % win.operation_step.get_label())
             check(win.escrow_banner.get_revealed() and "stale" in win.escrow_banner.get_title(),
                   "escrow_banner was %r for stale" % win.escrow_banner.get_title())
             check(win.local_banner.get_revealed(), "local_banner hidden with local_kits=1")
 
             win._on_status(True, json.dumps(dict(
-                base, last_failure="", crypto="hybrid-mceliece",
+                base, last_failure="", crypto="pq-mceliece",
                 drill_last="2026-12-01 PASSED",
                 escrow_confirmed=False, escrow_state="unknown", local_kits=0)))
             check(not win.fail_banner.get_revealed(), "fail_banner stayed after last_failure cleared")
             check(not win.drill_banner.get_revealed(), "drill_banner stayed after drill passed")
-            check("Dual-KEM PQ2" in win.operation_step.get_label(),
-                  "idle summary was %r for hybrid-mceliece" % win.operation_step.get_label())
+            check("Full PQE (Dual-KEM)" in win.operation_step.get_label(),
+                  "idle summary was %r for pq-mceliece" % win.operation_step.get_label())
             check(win.escrow_banner.get_revealed() and "older version" in win.escrow_banner.get_title(),
                   "escrow_banner was %r for unknown" % win.escrow_banner.get_title())
             check(not win.local_banner.get_revealed(), "local_banner visible with local_kits=0")
 
-            win._on_status(True, json.dumps(dict(base, escrow_confirmed=True)))
+            win._on_status(True, json.dumps(dict(base, crypto="hybrid", escrow_confirmed=True)))
+            check("Legacy PQ2 Hybrid" in win.operation_step.get_label(),
+                  "idle summary was %r for legacy hybrid" % win.operation_step.get_label())
             check(not win.escrow_banner.get_revealed(), "escrow_banner stayed visible when confirmed")
+
+            # Zero-GPG Full-PQE KeysPage rendering (pq_fpr + pq_sig_fpr set, encryption_fpr empty)
+            kp = tcgui.KeysPage(win)
+            kp.pq = {"supported": True, "pq3": True, "ml_kem": True, "slh_dsa": True, "mceliece": True}
+            kp.keys = {
+                "encryption_fpr": "", "encryption_secret_present": False,
+                "signing_fpr": "", "signing_secret_present": False, "signing_public_present": False,
+                "pq_fpr": "a" * 64, "pq_secret_present": True, "pq_public_present": True,
+                "pq_sig_fpr": "b" * 64, "pq_sig_secret_present": True, "pq_sig_public_present": True,
+                "signer_pinned": True, "pq_signer_pinned": True,
+                "escrow_state": "confirmed", "escrow_confirmed": True,
+                "escrow_fpr": "a" * 64, "escrow_when": "2026-12-18T12:00:00Z",
+                "crypto": "pq",
+            }
+            kp._render()
+            check(kp.p_enc.get_label() == "CAN DECRYPT",
+                  "Full-PQE zero-GPG enc pill was %r" % kp.p_enc.get_label())
+            check("SLH-DSA" in kp.r_sign.get_subtitle() and "root-pinned" in kp.r_sign.get_subtitle(),
+                  "Full-PQE sign subtitle was %r" % kp.r_sign.get_subtitle())
+            check(kp.p_escrow.get_label() == "CONFIRMED",
+                  "Full-PQE escrow pill was %r" % kp.p_escrow.get_label())
+            check(kp.btn_export.get_sensitive() and kp.btn_verify.get_sensitive() and kp.btn_pin_signer.get_sensitive(),
+                  "Full-PQE zero-GPG buttons were unexpectedly disabled")
+            check(not kp.legacy_crypto_row.get_visible(),
+                  "Full-PQE machine wrongly showed legacy_crypto_row")
+            # Legacy machine one-click switch writes TIMECRATE_CRYPTO=pq
+            kp.keys["crypto"] = "hybrid"
+            kp._render()
+            check(kp.legacy_crypto_row.get_visible(), "hybrid machine hid legacy_crypto_row")
+            kp._switch_to_full_pqe()
+            check(not kp.legacy_crypto_row.get_visible() and kp.keys["crypto"] == "pq",
+                  "Switch to Full PQE did not switch posture to pq")
+            cfg_txt = open(tcgui.user_config_path(), encoding="utf-8").read()
+            check("TIMECRATE_CRYPTO=pq" in cfg_txt,
+                  "Switch to Full PQE did not write TIMECRATE_CRYPTO=pq: %r" % cfg_txt)
+            # First-run check must NOT fire on a GPG-free Full-PQE box
+            win._first_run_shown = False
+            called_fr = []
+            real_fr = win._first_run
+            win._first_run = lambda: called_fr.append(1)
+            real_async_fr = tcgui.run_async
+            tcgui.run_async = lambda argv, cb, **kw: cb(True, json.dumps(kp.keys))
+            win._check_keys()
+            tcgui.run_async = real_async_fr
+            win._first_run = real_fr
+            check(not called_fr, "first-run wizard fired on a GPG-free Full-PQE machine")
 
             # Calendar failed-only day renders .has-failure
             from datetime import date

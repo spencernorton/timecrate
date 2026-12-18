@@ -5,7 +5,8 @@ manager can reproduce. Recovery is therefore: put the key back, reinstall the OS
 package manifest, and lay the kit's configuration back on top. Work through this in order.
 
 If Timecrate itself is not available, [BREAK-GLASS.md](BREAK-GLASS.md) does steps 2 to 4 with
-nothing but `gpg`, `zstd` and `tar`.
+nothing but OpenSSL 3.5+ (`pq-envelope.py`), `zstd` and `tar` (plus `gpg` only for legacy pre-3.5
+kits).
 
 ## 0. Put the identity back first
 
@@ -15,20 +16,23 @@ would leave every kit on the remote encrypted to a key that no longer exists any
 
 ```sh
 timecrate keys                                   # what, if anything, this machine holds
-timecrate import-key timecrate-secret.asc \
-    --signing-pub timecrate-signing-public.asc \
-    --pq-key pq-secret.pem \
-    --pq-signing-pub pq-sign-public.pem          # all are on the escrow sheet (omit PQ flags for classic kits)
-# If hybrid-mceliece was enabled, also import:
-#   timecrate pq import mceliece-secret.pem
-timecrate verify-key                             # can THIS machine read the newest kit? (works on classic, PQ1 & PQ2)
+
+# Full PQE (3.5.0+ default, zero GPG):
+timecrate import-key pq-secret.pem \
+    --pq-signing-pub pq-sign-public.pem          # add --mceliece-key mceliece-secret.pem for Dual-KEM
+
+# If you also have legacy pre-3.5 (.tar.zst.gpg) kits on the remote, also import GPG:
+#   timecrate import-key timecrate-secret.asc --signing-pub timecrate-signing-public.asc
+
+timecrate verify-key                             # can THIS machine read the newest kit? (PQ3/PQ2/PQ1/classic)
 sudo timecrate config pin-signer                 # pin signing fingerprints in root-owned /etc/timecrate/signer.pin
 ```
 
-`import-key` checks the file in a throwaway keyring before it touches the real one: a public-only
-export, a non-RSA key or an expired key is refused with the reason. `verify-key` answers what the
-recovery drill does not: the drill proves the escrowed key works, this proves the key on this
-machine does. None of these are `sudo` commands — the keyring belongs to the configured user.
+`import-key` validates PQ keys (algorithm + key integrity, including compact 172-byte seed-only
+ML-KEM PEMs) and validates legacy GPG keys in a throwaway keyring before touching the live store.
+`verify-key` answers what the recovery drill does not: the drill proves the escrowed key works, this
+proves the key on this machine does. None of these are `sudo` commands — the key store belongs to
+the configured user.
 
 `init` refuses to make a new key when the remote already holds kits, and points here instead.
 
@@ -41,7 +45,7 @@ not the release), and create the user whose home the kit carries.
 
 ```sh
 sudo timecrate restore <timestamp>                 # fetch, verify, extract into staging
-sudo timecrate restore --local <file.tar.zst.gpg>  # a kit you downloaded yourself
+sudo timecrate restore --local <file.tar.zst.pq>   # or a legacy .tar.zst.gpg kit you downloaded
 ```
 
 Restoring as root with the key imported only into your own keyring fails: `restore` runs as root
@@ -130,7 +134,8 @@ timecrate init                         # as the user: keeps the encryption key, 
 Keep the new signing public key with the escrow copies (`timecrate escrow-doc` writes a fresh
 sheet). To restore a kit signed by the OLD signing key, import that old public key from the sheet
 and name it for that one restore:
-`sudo TIMECRATE_EXPECT_SIGNER=<old fingerprint> timecrate restore <timestamp>`.
+`sudo TIMECRATE_EXPECT_PQ_SIGNER=<old sha256 fingerprint> timecrate restore <timestamp>`
+(or `TIMECRATE_EXPECT_SIGNER=<old gpg fingerprint>` for a legacy `.tar.zst.gpg` kit).
 
 The package enables the timers when it is installed. Prove the whole loop before trusting it:
 

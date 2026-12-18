@@ -87,7 +87,8 @@ CONF
     || no "backup failed: $(tail -3 /tmp/p2b.out)"
   kit="$(su alice -c 'timecrate list' 2>/dev/null | tail -1)"
   [ -n "$kit" ] && [ -f "/srv/remote/$kit" ] && [ -f "/srv/remote/$kit.sha256" ] \
-    && ok "the kit and its checksum are on the remote ($kit)" || no "no kit on the remote"
+    && case "$kit" in *.tar.zst.pq) true;; *) false;; esac \
+    && ok "the Full-PQE kit and its checksum are on the remote ($kit)" || no "no Full-PQE kit on the remote ($kit)"
   su alice -c 'timecrate verify --all' >/tmp/p2v.out 2>&1 && grep -q 'VERIFY OK: 1/1' /tmp/p2v.out \
     && ok "verify --all, unprivileged, authenticates and decrypts it" || no "verify: $(tail -2 /tmp/p2v.out)"
   if timecrate restore "$kit" >/tmp/p2r.out 2>&1; then
@@ -101,7 +102,7 @@ CONF
   timecrate recovery-drill >/tmp/p2d.out 2>&1 && ok "the recovery drill passes with the escrowed key alone" \
     || no "drill: $(tail -2 /tmp/p2d.out)"
   for _ in 1 2 3; do sleep 1; TIMECRATE_KEEP=2 TIMECRATE_KEEP_MONTHLY=0 TIMECRATE_KEEP_YEARLY=0 timecrate backup >/tmp/p2p.out 2>&1 || break; done
-  [ "$(find /srv/remote -name '*.tar.zst.gpg' | wc -l)" = 2 ] && [ "$(find /srv/remote -name '*.sha256' | wc -l)" = 2 ] \
+  [ "$(find /srv/remote -name '*.tar.zst.pq' | wc -l)" = 2 ] && [ "$(find /srv/remote -name '*.sha256' | wc -l)" = 2 ] \
     && [ "$(find /srv/remote -name '*.meta.json' | wc -l)" = 2 ] \
     && ok "retention prunes to the newest two, sidecars and all" || no "after pruning: $(ls /srv/remote | tr '\n' ' ')"
   systemctl start timecrate-backup.service; systemctl is-failed --quiet timecrate-backup.service \
@@ -147,7 +148,8 @@ class P(Adw.Application):
             if not str(w.status.get("cloud_kits", "")).isdigit(): bad.append("cloud_kits %r" % w.status.get("cloud_kits"))
             if len(w.kit_names) < 1: bad.append("no kits listed")
             buf = w.logview.get_buffer()
-            if "BEGIN PGP PRIVATE" in buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False): bad.append("key material in the log")
+            log_txt = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+            if "BEGIN PGP PRIVATE" in log_txt or "BEGIN PRIVATE KEY" in log_txt: bad.append("key material in the log")
             self.quit(); return False
         GLib.timeout_add(500, step)
 P(application_id="dev.norvi.TimecratePackageProbe").run([])

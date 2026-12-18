@@ -1,42 +1,65 @@
 # Break-glass: recover without Timecrate
 
-If Timecrate, or the machine it ran on, is gone, three standard tools are enough — `gpg`, `zstd`
-and `tar` — plus the escrowed secret key. Nothing from this project has to be installed.
+If Timecrate, or the machine it ran on, is gone, standard tools are enough — `openssl` (3.5+, via
+the self-contained `pq-envelope.py`), `zstd` and `tar` for Full-PQE `.tar.zst.pq` kits (zero GnuPG
+required), or `gpg`, `zstd` and `tar` for legacy pre-3.5 `.tar.zst.gpg` kits — plus your escrowed
+secret key(s). Nothing from this package has to be installed.
 
 ## 0. What you need
 
-- **The kit**: `timecrate-<ts>.tar.zst.gpg`, fetched from the remote with rclone or downloaded from
-  the provider's web interface. Kits written before 3.0.0 are named `timemachine-<ts>.tar.zst.gpg`;
-  everything below applies to them unchanged, except that the manifests directory inside is called
+- **The kit**: `timecrate-<ts>.tar.zst.pq` (Full PQE, 3.5.0+) or `timecrate-<ts>.tar.zst.gpg`
+  (legacy hybrid/classic), fetched from the remote with rclone or downloaded from the provider's web
+  interface. Kits written before 3.0.0 are named `timemachine-<ts>.tar.zst.gpg`; everything below
+  applies to them unchanged, except that the manifests directory inside is called
   `TIMEMACHINE-MANIFESTS`.
 - **Its checksum**: `<kit>.sha256`, beside it on the remote.
-- **The escrowed secret key**: `timecrate-secret.asc`, from wherever you escrowed it — the printed
-  sheet (`timecrate escrow-doc`, with a QR code), a password manager, another machine. A machine
-  that has used Timecrate since before 3.0.0 may have escrowed it as `timemachine-secret.asc`; it is
-  the same key.
-- **The signing public key**: `timecrate-signing-public.asc`, which proves the kit is yours. It is
-  on the escrow sheet, with its fingerprint.
+- **The escrowed secret key(s)**:
+  - Full PQE (`TIMECRATE-PQ3`): `pq-secret.pem` (full or 172-byte seed-only ML-KEM-1024 PEM from
+    your recovery sheet QR code / escrow), plus `mceliece-secret.pem` if Dual-KEM (`pq-mceliece`)
+    was enabled, and `pq-sign-public.pem` (the SLH-DSA-SHA2-256f signing public key on your recovery
+    sheet).
+  - Legacy hybrid/classic (`.tar.zst.gpg`): `timecrate-secret.asc` (or pre-3.0
+    `timemachine-secret.asc`) and `timecrate-signing-public.asc`, plus `pq-secret.pem` (and
+    `pq-sign-public.pem` / `mceliece-secret.pem`) for PQ2/PQ1 hybrid kits.
 
 ## 1. Check integrity (BEFORE unwrapping)
 
 Verify the downloaded file against its `.sha256` sidecar first — the checksum covers the outer
-archive file as stored on the remote (whether classic, PQ1, or PQ2):
+archive file as stored on the remote (whether PQ3, PQ2, PQ1, or classic):
 
 ```sh
-sha256sum -c timecrate-<ts>.tar.zst.gpg.sha256    # must print: OK
+sha256sum -c timecrate-<ts>.tar.zst.pq.sha256     # or .tar.zst.gpg.sha256 — must print: OK
 ```
 
 The checksum only catches damage in transit. The signature verification below is the proof.
 
-## 1b. Post-quantum wrapped kits (`TIMECRATE-PQ2` / `TIMECRATE-PQ1`)
+## 1a. Full PQE kits (`TIMECRATE-PQ3`, `.tar.zst.pq`, 3.5.0+) — zero GPG
 
-Inspect line 1 of the kit (`head -c 14 KIT`). Classic kits skip this section entirely.
+Inspect line 1 of the kit (`head -c 14 KIT`). If it starts with `TIMECRATE-PQ3`, verify its
+mandatory `SLH-DSA-SHA2-256f` signature and decrypt directly to `kit.tar.zst` with `pq-envelope.py`
+(shipped in `/usr/libexec/timecrate/pq-envelope.py` and in every release repository; requires only
+`python3` and OpenSSL 3.5+ `libcrypto.so.3`, plus `mceliece` or `python3-mceliece` if the kit also
+used Classic McEliece):
 
-### `TIMECRATE-PQ2` (3.3.0+, streaming AEAD + SLH-DSA + optional Classic McEliece)
+```sh
+python3 /usr/libexec/timecrate/pq-envelope.py unwrap \
+  --input timecrate-<ts>.tar.zst.pq \
+  --output kit.tar.zst \
+  --ml-kem-secret pq-secret.pem \
+  --sig-public pq-sign-public.pem \
+  --require-sig
+  # add --mceliece-secret mceliece-secret.pem if Dual-KEM (pq-mceliece) was enabled
+```
 
-Unwrap with `pq-envelope.py` (shipped in `/usr/libexec/timecrate/pq-envelope.py` and in every
-release repository; requires only `python3` and OpenSSL 3.5+ `libcrypto.so.3`, plus `mceliece` or
-`python3-mceliece` if the kit also used Classic McEliece):
+`pq-envelope.py` verifies the mandatory `SLH-DSA-SHA2-256f` signature BEFORE decapsulating and
+verifies every chunk's AES-256-GCM tag (binding header digest as AAD) before finishing `kit.tar.zst`.
+Skip steps 1b, 2, and the `gpg` line of step 3 — go straight to extracting `kit.tar.zst` in step 3!
+
+## 1b. Legacy post-quantum hybrid kits (`TIMECRATE-PQ2` / `TIMECRATE-PQ1`, `.tar.zst.gpg`)
+
+Inspect line 1 of the kit (`head -c 14 KIT`). Classic GPG kits skip this section entirely.
+
+### `TIMECRATE-PQ2` (3.3.0–3.4.x, streaming AEAD + SLH-DSA + inner GPG)
 
 ```sh
 python3 /usr/libexec/timecrate/pq-envelope.py unwrap \
@@ -63,26 +86,27 @@ tail -n +2 KIT | gpg --batch --pinentry-mode loopback --passphrase-file kem.pass
 
 `inner.gpg` is now the ordinary signed GPG kit: continue at step 2 with it.
 
-## 2. Import the GPG keys
+## 2. Import the legacy GPG keys (legacy `.tar.zst.gpg` kits only)
 
 ```sh
 gpg --import timecrate-secret.asc            # decryption
 gpg --import timecrate-signing-public.asc    # authentication
 ```
 
-## 3. Decrypt, verify the signature, then extract
+## 3. Decrypt (legacy GPG only) and extract `kit.tar.zst`
 
-Never pipe `gpg` straight into `tar`: gpg reports the signature only at the end of the stream,
-after tar has already written everything. Decrypt to a file, check the signature, and only then
-extract:
+For legacy `.tar.zst.gpg` kits, never pipe `gpg` straight into `tar`: gpg reports the signature only
+at the end of the stream, after tar has already written everything. Decrypt to `kit.tar.zst` and
+check `VALIDSIG` first (Full-PQE `TIMECRATE-PQ3` kits already produced a verified `kit.tar.zst` in
+step 1a):
 
 ```sh
-gpg --status-file st.txt -o kit.tar.zst -d timecrate-<ts>.tar.zst.gpg
+# Legacy .tar.zst.gpg only:
+gpg --status-file st.txt -o kit.tar.zst -d inner.gpg   # or timecrate-<ts>.tar.zst.gpg for classic
 grep VALIDSIG st.txt    # MUST print a line with the signing fingerprint from the escrow sheet.
-                        # No VALIDSIG means a forged or tampered kit: STOP
-                        # (unless gpg failed for lack of space: see below).
-                        # (The tool refuses an unpinned signature the same way; to pin one
-                        #  explicitly, pass TIMECRATE_EXPECT_SIGNER=<fingerprint from the sheet>.)
+                        # No VALIDSIG means a forged or tampered kit: STOP.
+
+# Extract (all kit formats — Full PQE and legacy):
 mkdir -p restore        # inspect first: extract into ./restore
 zstd -dc --long=27 < kit.tar.zst \
   | sudo tar --numeric-owner --acls --xattrs -xpf - -C restore
@@ -141,4 +165,5 @@ The rest — desktop settings, units, crontabs — is in the extracted tree. [RE
 has the whole machine in order.
 
 > A kit is a plain `tar` of real paths (`etc/…`, `home/…`, `var/lib/…`), compressed with zstd and
-> encrypted with GnuPG (AES-256). Any machine with those three tools can open it.
+> encrypted with `TIMECRATE-PQ3` (ML-KEM-1024 + AES-256-GCM + SLH-DSA-SHA2-256f, or legacy GnuPG
+> for pre-3.5 kits). Any machine with OpenSSL 3.5+, Python 3, zstd and tar can open Full-PQE kits.

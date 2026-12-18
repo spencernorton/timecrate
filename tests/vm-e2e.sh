@@ -39,7 +39,7 @@ ok(){ echo "  [PASS] $*"; PASS=$((PASS+1)); }
 no(){ echo "  [FAIL] $*"; FAIL=$((FAIL+1)); }
 TOKEN="$(cat ~/e2e/token)"; REMOTE="$(cat ~/e2e/remote)"; DRIVE_LEG="$(cat ~/e2e/drive-leg)"
 export TIMECRATE_INCLUDE=/home/ubuntu/e2e/include TIMECRATE_EXCLUDE=/home/ubuntu/e2e/exclude
-export TIMECRATE_REMOTE="$REMOTE" TIMECRATE_MIN_MB=0 TIMECRATE_CRYPTO=hybrid
+export TIMECRATE_REMOTE="$REMOTE" TIMECRATE_MIN_MB=0
 [ "$DRIVE_LEG" = real ] && export TIMECRATE_DRIVE_CONF=/home/ubuntu/e2e/rclone-drive.conf
 
 echo "S1: install the built packages"
@@ -50,25 +50,26 @@ V="$(dpkg-deb -f ~/debs/timecrate_*_all.deb Version)"   # the package just insta
 command -v timecrate >/dev/null && [ "$(timecrate version)" = "timecrate $V" ] \
   && ok "installed engine reports $V" || no "engine missing or wrong version"
 
-echo "S2: init creates the GPG and PQ identities"
+echo "S2: init creates the Full-PQE identities (ML-KEM-1024 + SLH-DSA-SHA2-256f, zero GPG)"
 mkdir -p ~/e2e-data && printf 'marker %s\n' "$TOKEN" > ~/e2e-data/marker.txt
 printf 'home/ubuntu/e2e-data\n' > ~/e2e/include; printf '' > ~/e2e/exclude
 # a folder destination has to exist: since 3.2.0 a missing one stops the backup, as an unmounted drive must
 case "$REMOTE" in /*) mkdir -p "$REMOTE";; esac
 timecrate init >/tmp/init.log 2>&1 && [ -s ~/.config/timecrate/pq-secret.pem ] \
-  && ok "init created GPG + ML-KEM-1024 keys" || no "init failed: $(tail -2 /tmp/init.log)"
+  && [ -s ~/.config/timecrate/pq-sign-secret.pem ] && [ ! -e ~/.config/timecrate/recipients.txt ] \
+  && ok "init created Full-PQE keys (ML-KEM-1024 + SLH-DSA, no GPG)" || no "init failed: $(tail -2 /tmp/init.log)"
 PQFPR="$(timecrate pq status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["fpr"])')"
 
-echo "S3: hybrid backup uploads a PQ-wrapped kit (leg: $DRIVE_LEG)"
+echo "S3: Full-PQE backup uploads a TIMECRATE-PQ3 kit (leg: $DRIVE_LEG)"
 sudo env TIMECRATE_INCLUDE="$TIMECRATE_INCLUDE" TIMECRATE_EXCLUDE="$TIMECRATE_EXCLUDE" \
-  TIMECRATE_REMOTE="$REMOTE" TIMECRATE_MIN_MB=0 TIMECRATE_CRYPTO=hybrid \
+  TIMECRATE_REMOTE="$REMOTE" TIMECRATE_MIN_MB=0 \
   ${TIMECRATE_DRIVE_CONF:+TIMECRATE_DRIVE_CONF="$TIMECRATE_DRIVE_CONF"} \
   timecrate backup >/tmp/backup.log 2>&1 \
   && ok "backup completed" || no "backup failed: $(tail -2 /tmp/backup.log)"
 KIT="$(timecrate list 2>/dev/null | tail -1)"
-[ -n "$KIT" ] && ok "remote lists the kit: $KIT" || no "remote lists nothing"
+case "$KIT" in *.tar.zst.pq) ok "remote lists the Full-PQE kit: $KIT";; *) no "unexpected kit name: $KIT";; esac
 timecrate verify --remote >/tmp/verify.log 2>&1 && grep -q 'VERIFY OK' /tmp/verify.log \
-  && ok "kit on the remote verifies (PQ unwrap + signature)" || no "remote verify failed: $(tail -2 /tmp/verify.log)"
+  && ok "kit on the remote verifies (PQ3 SLH-DSA + AEAD unwrap)" || no "remote verify failed: $(tail -2 /tmp/verify.log)"
 
 echo "S4: escrow sheet (TXT + PDF), then WIPE the identity and the data"
 mkdir -p ~/escrow
@@ -81,28 +82,26 @@ mv ~/.config/timecrate ~/identity-wiped
 rm -rf ~/e2e-data
 [ ! -e ~/.config/timecrate/pq-secret.pem ] && ok "identity wiped (only the sheet survives)" || no "wipe incomplete"
 
-echo "S5: rebuild identity from the sheet alone, restore from the remote"
-sed -n '/BEGIN PGP PRIVATE KEY BLOCK/,/END PGP PRIVATE KEY BLOCK/p' ~/escrow/sheet.txt > ~/escrow/secret.asc
-sed -n '/BEGIN PGP PUBLIC KEY BLOCK/,/END PGP PUBLIC KEY BLOCK/p' ~/escrow/sheet.txt > ~/escrow/signing-pub.asc
-sed -n '/--- PQ SECRET KEY/,/--- PQ PUBLIC KEY/p' ~/escrow/sheet.txt \
+echo "S5: rebuild Full-PQE identity from the sheet alone, restore from the remote"
+sed -n '/--- PQ SECRET KEY (ML-KEM-1024, COMPACT SEED/,/--- PQ SECRET KEY (ML-KEM-1024, FULL/p' ~/escrow/sheet.txt \
   | sed -n '/BEGIN PRIVATE KEY/,/END PRIVATE KEY/p' > ~/escrow/pq.pem
-timecrate import-key ~/escrow/secret.asc --signing-pub ~/escrow/signing-pub.asc --yes >/tmp/import.log 2>&1 \
-  && ok "GPG identity imported from the sheet" || no "import-key failed: $(tail -2 /tmp/import.log)"
-timecrate pq import ~/escrow/pq.pem >/tmp/pqimport.log 2>&1 \
+sed -n '/--- PQ SIGNING PUBLIC KEY/,/---/p' ~/escrow/sheet.txt \
+  | sed -n '/BEGIN PUBLIC KEY/,/END PUBLIC KEY/p' > ~/escrow/pq-sign-pub.pem
+timecrate import-key ~/escrow/pq.pem --pq-signing-pub ~/escrow/pq-sign-pub.pem --yes >/tmp/pqimport.log 2>&1 \
   && [ "$(timecrate pq status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["fpr"])')" = "$PQFPR" ] \
-  && ok "PQ identity imported from the sheet (same fingerprint)" || no "pq import failed: $(tail -2 /tmp/pqimport.log)"
-TS="${KIT#timecrate-}"; TS="${TS%.tar.zst.gpg}"
+  && ok "Full-PQE identity imported from compact seed on sheet (same fingerprint)" || no "import failed: $(tail -2 /tmp/pqimport.log)"
+TS="${KIT#timecrate-}"; TS="${TS%.tar.zst.pq}"
 sudo env TIMECRATE_REMOTE="$REMOTE" ${TIMECRATE_DRIVE_CONF:+TIMECRATE_DRIVE_CONF="$TIMECRATE_DRIVE_CONF"} \
   timecrate restore "$TS" >/tmp/restore.log 2>&1 \
   && ok "restore fetched and authenticated the kit" || no "restore failed: $(tail -2 /tmp/restore.log)"
 FOUND="$(sudo find /var/lib/timecrate/staging -name marker.txt -path '*e2e-data*' 2>/dev/null | head -1)"
 [ -n "$FOUND" ] && sudo grep -q "$TOKEN" "$FOUND" \
   && ok "restored marker carries the original token" || no "restored marker missing or wrong"
-# the drill is the escrow proof: it must open the hybrid kit, not just classic ones
+# the drill is the escrow proof: it must open the Full-PQE kit using only the escrowed seed PEM
 sudo env TIMECRATE_REMOTE="$REMOTE" ${TIMECRATE_DRIVE_CONF:+TIMECRATE_DRIVE_CONF="$TIMECRATE_DRIVE_CONF"} \
-  timecrate recovery-drill /home/ubuntu/escrow/secret.asc >/tmp/drill.log 2>&1 \
+  timecrate recovery-drill --pq-key /home/ubuntu/escrow/pq.pem >/tmp/drill.log 2>&1 \
   && grep -q 'RECOVERY DRILL PASSED' /tmp/drill.log \
-  && ok "recovery drill passes against the hybrid kit" || no "drill failed: $(tail -2 /tmp/drill.log)"
+  && ok "recovery drill passes against the Full-PQE kit" || no "drill failed: $(tail -2 /tmp/drill.log)"
 echo "==== IN-VM RESULT: $PASS PASS / $FAIL FAIL ===="
 [ "$FAIL" -eq 0 ]
 EOS

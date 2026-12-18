@@ -33,8 +33,12 @@ else
 fi
 mkdir -p /tmp/tm   # lock/state parents (on a real box /run/lock exists)
 
-echo "== T2: demo (crypto + fidelity round-trip) =="
+echo "== T2: demo (Full PQE TIMECRATE-PQ3 crypto + fidelity round-trip) =="
 if "$TC" demo >/tmp/demo.out 2>&1; then ok "demo PASS"; else no "demo failed: $(tail -3 /tmp/demo.out)"; fi
+
+# T5-T68 are the cumulative v1.0-v3.4 backward-compatibility suite (classic, PQ1, PQ2, pre-3.0);
+# pin legacy TIMECRATE_CRYPTO=classic for them, then T69 tests the 3.5.0 Full-PQE default GPG-free.
+export TIMECRATE_CRYPTO=classic
 
 echo "== T3: broken include file dies loud =="
 if TIMECRATE_INCLUDE=/nonexistent "$TC" backup --dry-run >/tmp/t3.out 2>&1; then
@@ -2568,8 +2572,14 @@ for a in it:
 def local(p):
     return os.path.join("/tmp/fr60", p.split(":", 1)[1]) if ":" in p else p
 def expand(pat):
-    m = re.match(r"\{([^}]*)\}(.*)", pat)
-    return [a + m.group(2) for a in m.group(1).split(",")] if m else [pat]
+    m = re.search(r"\{([^}]*)\}", pat)
+    if not m:
+        return [pat]
+    pre, post = pat[:m.start()], pat[m.end():]
+    out = []
+    for alt in m.group(1).split(","):
+        out.extend(expand(pre + alt + post))
+    return out
 cmd = args[0] if args else ""
 if cmd == "lsf":
     d = local(args[1])
@@ -3236,7 +3246,7 @@ else
     || no "set-user did not pin: $(tr '\n' '|' < "$t67/etc/timecrate.conf")"
 
   # b) a key command under root runs as the account -- 3.1.3 left the key store root-owned
-  tc67 init >"$t67/init.out" 2>&1 || true
+  tc67 init --classic >"$t67/init.out" 2>&1 || true
   [ -s "$h67/.config/timecrate/recipients.txt" ] && [ -s "$h67/.config/timecrate/pq-secret.pem" ] \
     && [ -z "$(find "$h67" ! -user "$u67" 2>/dev/null | head -1)" ] \
     && ok "init under root runs as the account: nothing in its home is root-owned" \
@@ -3638,10 +3648,10 @@ rm -rf "$t67" /root/t67repo
 
 echo "== T68: v3.3.0 PQ2 AEAD + SLH-DSA, root signer pin, rotating sweep, CACHEDIR.TAG, failure logging, local prune, harden PQ =="
 t68=/tmp/t68; rm -rf "$t68"; mkdir -p "$t68/etc" "$t68/staging" "$t68/remote" "$t68/src/cache"
-# a) pq-envelope.py self-test (HKDF-SHA512, AES-256-GCM AEAD, header AAD, truncation, SLH-DSA)
+# a) pq-envelope.py self-test (HKDF-SHA512, AES-256-GCM AEAD, header AAD, truncation, SLH-DSA, PQ2 compat)
 python3 "$REPO/deploy/pq-envelope.py" selftest >"$t68/selftest.out" 2>&1 \
-  && grep -q 'PQ2 SELFTEST OK' "$t68/selftest.out" \
-  && ok "pq-envelope.py selftest passes (AEAD + AAD + SLH-DSA + tamper)" \
+  && grep -qE 'PQ[23] SELFTEST OK' "$t68/selftest.out" \
+  && ok "pq-envelope.py selftest passes (PQ3 + PQ2-compat + AEAD + AAD + SLH-DSA + tamper)" \
   || no "pq-envelope.py selftest failed: $(tail -2 "$t68/selftest.out")"
 
 # b) CACHEDIR.TAG exclusion + dry-run / MAX_MB breakdown + failure logging + local prune
@@ -3761,6 +3771,7 @@ if id "$u68" >/dev/null 2>&1 || useradd -m -s /bin/bash "$u68" >/dev/null 2>&1; 
   cat > "$r68/etc/timecrate.conf" <<EU68
 TIMECRATE_USER=$u68
 TIMECRATE_REMOTE=$t68/udest
+TIMECRATE_CRYPTO=classic
 TIMECRATE_MIN_MB=0
 TIMECRATE_MAX_MB=20
 EU68
@@ -3802,6 +3813,266 @@ EU68
 fi
 [ "$made68" = 1 ] && userdel -rf "$u68" >/dev/null 2>&1
 rm -rf "$t68" "$r68"
+
+echo "== T69: v3.5.0 Full Post-Quantum Encryption (TIMECRATE-PQ3, .tar.zst.pq, GPG-free, seed-only QR, mixed series) =="
+unset TIMECRATE_CRYPTO
+t69=/tmp/t69; rm -rf "$t69"; mkdir -p "$t69/etc" "$t69/staging" "$t69/remote" "$t69/src" "$t69/nogpg"
+chmod 755 "$t69" "$t69/nogpg"
+# Build a PATH without gpg/gpg-agent to prove Full PQE runs 100% GPG-free!
+for dir69 in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+  [ -d "$dir69" ] || continue
+  for b69 in "$dir69"/*; do
+    [ -e "$b69" ] || continue
+    bn69="$(basename "$b69")"
+    case "$bn69" in gpg|gpg2|gpg-agent|gpgconf|gpgv) continue;; esac
+    [ -e "$t69/nogpg/$bn69" ] || ln -s "$b69" "$t69/nogpg/$bn69"
+  done
+done
+echo full-pqe-payload-69 > "$t69/src/secret-data.txt"
+ln -s secret-data.txt "$t69/src/link.txt"
+printf 'tmp/t69/src\n' > "$t69/etc/include"; : > "$t69/etc/exclude"
+cat > "$t69/etc/timecrate.conf" <<E69
+TIMECRATE_USER=root
+TIMECRATE_REMOTE=$t69/remote
+TIMECRATE_MIN_MB=0
+TIMECRATE_MAX_MB=20
+E69
+tc69(){ env PATH="$t69/nogpg" TIMECRATE_SYSTEM_CONF="$t69/etc/timecrate.conf" TIMECRATE_ETC="$t69/etc" \
+  TIMECRATE_CONF="$t69/conf" TIMECRATE_STATE="$t69/state" TIMECRATE_STAGING="$t69/staging" \
+  TIMECRATE_LOCK="$t69/lock" TIMECRATE_INCLUDE="$t69/etc/include" TIMECRATE_EXCLUDE="$t69/etc/exclude" \
+  "$TC" "$@"; }
+
+# a) Default posture is pq; init creates ML-KEM-1024 + SLH-DSA-SHA2-256f with ZERO GPG!
+[ "$(tc69 config get CRYPTO 2>/dev/null)" = "pq" ] \
+  && ok "default TIMECRATE_CRYPTO posture is 'pq' (Full PQE)" \
+  || no "default posture was $(tc69 config get CRYPTO 2>/dev/null)"
+if tc69 init >"$t69/init.out" 2>&1 \
+   && [ -s "$t69/conf/pq-secret.pem" ] && [ -s "$t69/conf/pq-sign-secret.pem" ] \
+   && [ -s "$t69/conf/pq-sign-public.pem" ] \
+   && [ ! -e "$t69/conf/recipients.txt" ] && [ ! -d "$t69/conf/gnupg" ]; then
+  ok "GPG-free init creates ML-KEM-1024 + SLH-DSA-SHA2-256f and no GPG keyring"
+else
+  no "GPG-free init failed: $(tail -3 "$t69/init.out") / $(ls -la "$t69/conf" 2>/dev/null)"
+fi
+pqf69="$(tc69 pq status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["fpr"])')"
+pqs69="$(tc69 pq status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["sig_fpr"])')"
+tc69 init >/dev/null 2>&1
+[ "$(tc69 pq status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["fpr"])')" = "$pqf69" ] \
+  && [ "$(tc69 pq status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["sig_fpr"])')" = "$pqs69" ] \
+  && ok "Full-PQE init is idempotent (no key churn)" || no "second Full-PQE init rotated keys"
+
+# b) GPG-free backup -> .tar.zst.pq (TIMECRATE-PQ3) -> list -> verify -> restore -> verify-key
+if tc69 backup >"$t69/bk.out" 2>&1; then
+  kit69="$(ls "$t69/remote"/timecrate-*.tar.zst.pq 2>/dev/null | head -1)"
+  meta69="$(ls "$t69/remote"/timecrate-*.meta.json 2>/dev/null | head -1)"
+  [ -s "$kit69" ] && head -n1 "$kit69" | grep -q '^TIMECRATE-PQ3 ' \
+    && grep -q '"crypto":"pq"' "$meta69" && grep -q '"pq_format":"pq3"' "$meta69" \
+    && ok "GPG-free backup emits TIMECRATE-PQ3 .tar.zst.pq kit + sidecars" \
+    || no "unexpected PQ3 kit/meta: kit=$kit69 hdr=$(head -c 60 "$kit69" 2>/dev/null)"
+else
+  no "GPG-free backup failed: $(tail -3 "$t69/bk.out")"
+fi
+tc69 verify --remote >"$t69/vr.out" 2>&1 && grep -q 'VERIFY OK' "$t69/vr.out" \
+  && ok "GPG-free verify --remote authenticates SLH-DSA and decrypts PQ3 kit" \
+  || no "GPG-free verify --remote failed: $(tail -2 "$t69/vr.out")"
+tc69 verify-key >"$t69/vk.out" 2>&1 && grep -q 'VERIFY-KEY OK' "$t69/vk.out" \
+  && tc69 verify-key --deep >"$t69/vkd.out" 2>&1 && grep -q 'VERIFY-KEY OK (deep)' "$t69/vkd.out" \
+  && ok "GPG-free verify-key (header + --deep) succeeds on PQ3 kit" \
+  || no "GPG-free verify-key failed: $(tail -2 "$t69/vk.out" "$t69/vkd.out")"
+ts69="$(basename "$kit69" | sed 's/^timecrate-//; s/\.tar\.zst\.pq$//')"
+if tc69 restore "$ts69" >"$t69/rest.out" 2>&1; then
+  ext69="$(find "$t69/staging" -path '*extracted/tmp/t69/src/secret-data.txt' 2>/dev/null | head -1)"
+  [ -n "$ext69" ] && [ "$(cat "$ext69")" = full-pqe-payload-69 ] \
+    && [ -L "$(dirname "$ext69")/link.txt" ] \
+    && ok "GPG-free restore extracts PQ3 content + symlinks byte-for-byte" \
+    || no "PQ3 restore content mismatch"
+else
+  no "GPG-free restore failed: $(tail -2 "$t69/rest.out")"
+fi
+
+# c) Forged (unsigned), wrong-signer, tampered, and truncated PQ3 kits MUST all be refused!
+printf 'evil-pq3\n' > "$t69/evil.txt"
+tar -cf - -C "$t69" evil.txt | zstd -q --long=27 \
+  | python3 "$REPO/deploy/pq-envelope.py" wrap --format pq3 --payload tar.zst \
+      --ml-kem-pub "$t69/conf/pq-public.pem" --output "$t69/unsigned.tar.zst.pq" >/dev/null 2>&1 \
+  && no "pq-envelope.py allowed unsigned PQ3 wrap" \
+  || ok "pq-envelope.py refuses to create an unsigned PQ3 envelope"
+openssl genpkey -algorithm SLH-DSA-SHA2-256f -out "$t69/att-sig.sec" 2>/dev/null
+openssl pkey -in "$t69/att-sig.sec" -pubout -out "$t69/att-sig.pub" 2>/dev/null
+tar -cf - -C "$t69" evil.txt | zstd -q --long=27 \
+  | python3 "$REPO/deploy/pq-envelope.py" wrap --format pq3 --payload tar.zst \
+      --ml-kem-pub "$t69/conf/pq-public.pem" \
+      --sig-secret "$t69/att-sig.sec" --sig-public "$t69/att-sig.pub" \
+      --output "$t69/wrongsig.tar.zst.pq" >/dev/null 2>&1
+if tc69 restore --local "$t69/wrongsig.tar.zst.pq" >"$t69/ws.out" 2>&1; then
+  no "PQ3 kit signed by wrong SLH-DSA key was extracted!"
+else
+  ok "PQ3 kit signed by wrong SLH-DSA key is refused before extraction"
+fi
+cp "$kit69" "$t69/tamper.tar.zst.pq"
+printf 'XXXX' | dd of="$t69/tamper.tar.zst.pq" bs=1 seek=500 conv=notrunc 2>/dev/null
+tc69 verify "$t69/tamper.tar.zst.pq" >/dev/null 2>&1 \
+  && no "tampered PQ3 kit verified!" || ok "tampered PQ3 kit is rejected"
+head -c 256 "$kit69" > "$t69/trunc.tar.zst.pq"
+tc69 verify "$t69/trunc.tar.zst.pq" >/dev/null 2>&1 \
+  && no "truncated PQ3 kit verified!" || ok "truncated PQ3 kit is rejected"
+
+# d) Compact seed-only ML-KEM export (172 B) + GPG-free import-key + escrow-doc (TXT & PDF)
+tc69 pq export --seed-only --out "$t69/seed.pem" >"$t69/se.out" 2>&1
+seed_sz="$(stat -c %s "$t69/seed.pem" 2>/dev/null || echo 0)"
+[ "$seed_sz" -gt 100 ] && [ "$seed_sz" -lt 300 ] \
+  && ok "pq export --seed-only produces compact ML-KEM-1024 PEM (${seed_sz} bytes)" \
+  || no "unexpected seed-only size: $seed_sz ($(tail -1 "$t69/se.out"))"
+tc69 escrow-doc "$t69/sheet.txt" >"$t69/ed.out" 2>&1 \
+  && tc69 escrow-doc --format pdf "$t69/sheet.pdf" >"$t69/edp.out" 2>&1 \
+  && grep -q 'COMPACT SEED' "$t69/sheet.txt" && grep -q 'PQ SIGNING PUBLIC KEY' "$t69/sheet.txt" \
+  && ! grep -q 'BEGIN PGP PRIVATE KEY BLOCK' "$t69/sheet.txt" \
+  && [ "$(head -c 4 "$t69/sheet.pdf")" = '%PDF' ] \
+  && ok "GPG-free escrow-doc writes TXT + PDF with compact seed PEM and zero GPG blocks" \
+  || no "GPG-free escrow-doc failed: $(tail -2 "$t69/ed.out" "$t69/edp.out")"
+# Wipe key store, import ONLY the compact seed + SLH-DSA pub via GPG-free import-key, and verify!
+cp "$t69/conf/pq-sign-public.pem" "$t69/sigpub.pem"
+cp "$t69/conf/pq-sign-secret.pem" "$t69/sigsec.pem"
+rm -rf "$t69/conf"
+tc69 import-key "$t69/seed.pem" --dry-run >"$t69/ikd.out" 2>&1 && grep -qx "$pqf69" "$t69/ikd.out" \
+  && tc69 import-key "$t69/seed.pem" --pq-signing-pub "$t69/sigpub.pem" --yes >"$t69/ik.out" 2>&1 \
+  && tc69 verify --remote >"$t69/vseed.out" 2>&1 && grep -q 'VERIFY OK' "$t69/vseed.out" \
+  && ok "GPG-free import-key restores compact seed PEM (same fpr) and verifies PQ3 kit" \
+  || no "seed-only import-key round-trip failed: $(tail -2 "$t69/ikd.out" "$t69/ik.out" "$t69/vseed.out")"
+cp "$t69/sigsec.pem" "$t69/conf/pq-sign-secret.pem"; chmod 600 "$t69/conf/pq-sign-secret.pem"
+
+# e) break-glass extracts signed PQ3 kit GPG-free; recovery-drill passes on mixed PQ3 + legacy PQ2 remote!
+tc69 break-glass "$kit69" "$t69/bg-ok" >"$t69/bg.out" 2>&1 \
+  && [ "$(cat "$t69/bg-ok/tmp/t69/src/secret-data.txt" 2>/dev/null)" = full-pqe-payload-69 ] \
+  && grep -q 'pq-envelope.py unwrap' "$t69/bg.out" \
+  && ok "GPG-free break-glass prints raw PQ3 commands and extracts signed kit" \
+  || no "GPG-free break-glass failed: $(tail -3 "$t69/bg.out")"
+tc69 recovery-drill --pq-key "$t69/seed.pem" >"$t69/dr1.out" 2>&1 && grep -q 'RECOVERY DRILL PASSED' "$t69/dr1.out" \
+  && ok "GPG-free recovery-drill passes using compact seed PEM alone" \
+  || no "GPG-free recovery-drill failed: $(tail -3 "$t69/dr1.out")"
+
+# Mixed series: add a legacy .tar.zst.gpg kit into the same remote (using host PATH with gpg)
+TIMECRATE_CRYPTO=hybrid env TIMECRATE_SYSTEM_CONF="$t69/etc/timecrate.conf" TIMECRATE_ETC="$t69/etc" \
+  TIMECRATE_CONF="$t69/conf" TIMECRATE_STATE="$t69/state" TIMECRATE_STAGING="$t69/staging" \
+  TIMECRATE_LOCK="$t69/lock" TIMECRATE_INCLUDE="$t69/etc/include" TIMECRATE_EXCLUDE="$t69/etc/exclude" \
+  "$TC" init --classic >/dev/null 2>&1
+sleep 1
+TIMECRATE_CRYPTO=hybrid env TIMECRATE_SYSTEM_CONF="$t69/etc/timecrate.conf" TIMECRATE_ETC="$t69/etc" \
+  TIMECRATE_CONF="$t69/conf" TIMECRATE_STATE="$t69/state" TIMECRATE_STAGING="$t69/staging" \
+  TIMECRATE_LOCK="$t69/lock" TIMECRATE_INCLUDE="$t69/etc/include" TIMECRATE_EXCLUDE="$t69/etc/exclude" \
+  "$TC" backup >"$t69/bkmix.out" 2>&1
+sleep 1
+tc69 backup >"$t69/bk2.out" 2>&1
+mix_n="$(tc69 list 2>/dev/null | wc -l)"
+[ "$mix_n" = 3 ] && tc69 list 2>/dev/null | grep -q '\.tar\.zst\.pq$' && tc69 list 2>/dev/null | grep -q '\.tar\.zst\.gpg$' \
+  && ok "list handles mixed .tar.zst.pq and .tar.zst.gpg kits as one chronological series ($mix_n kits)" \
+  || no "mixed list wrong ($mix_n): $(tc69 list 2>/dev/null)"
+env TIMECRATE_SYSTEM_CONF="$t69/etc/timecrate.conf" TIMECRATE_ETC="$t69/etc" \
+  TIMECRATE_CONF="$t69/conf" TIMECRATE_STATE="$t69/state" TIMECRATE_STAGING="$t69/staging" \
+  TIMECRATE_LOCK="$t69/lock" TIMECRATE_INCLUDE="$t69/etc/include" TIMECRATE_EXCLUDE="$t69/etc/exclude" \
+  "$TC" recovery-drill "$t69/conf/timecrate-secret.asc" --pq-key "$t69/seed.pem" >"$t69/drmix.out" 2>&1 \
+  && grep -q 'RECOVERY DRILL PASSED' "$t69/drmix.out" && grep -q '3 kits, 3 signature-verified' "$t69/drmix.out" \
+  && ok "recovery-drill verifies mixed PQ3 (.pq) + legacy PQ2 (.gpg) remote end-to-end (3/3)" \
+  || no "mixed recovery-drill failed: $(tail -n 3 "$t69/drmix.out")"
+
+# f) GPG-free harden (fresh pure-PQ conf) + root-owned signer.pin (pq_sign=) for non-root user
+u69=tcuser69; made69=0; r69=/var/lib/timecrate-t69
+if id "$u69" >/dev/null 2>&1 || useradd -m -s /bin/bash "$u69" >/dev/null 2>&1; then
+  made69=1
+  chmod 755 "$t69" "$t69/nogpg"
+  rm -rf "$r69"; mkdir -p "$r69/etc" "$r69/staging" "$t69/udest" "$t69/umark"
+  chmod 755 "$r69" "$r69/etc" "$t69/umark" "$t69/udest"; chmod 700 "$r69/staging"
+  echo pinproof-pq3-69 > "$t69/umark/f"; chown -R "$u69:$u69" "$t69/udest"
+  printf 'tmp/t69/umark\n' > "$r69/etc/include"; : > "$r69/etc/exclude"
+  cat > "$r69/etc/timecrate.conf" <<EU69
+TIMECRATE_USER=$u69
+TIMECRATE_REMOTE=$t69/udest
+TIMECRATE_MIN_MB=0
+TIMECRATE_MAX_MB=20
+EU69
+  chmod 644 "$r69/etc/timecrate.conf" "$r69/etc/include" "$r69/etc/exclude"
+  tcu69(){ env -i PATH="$t69/nogpg" HOME=/root TIMECRATE_SYSTEM_CONF="$r69/etc/timecrate.conf" \
+    TIMECRATE_ETC="$r69/etc" TIMECRATE_STAGING="$r69/staging" TIMECRATE_LOCK="$r69/lock" \
+    TIMECRATE_INCLUDE="$r69/etc/include" TIMECRATE_EXCLUDE="$r69/etc/exclude" \
+    "$TC" "$@"; }
+  tcu69 init >"$t69/ui.out" 2>&1 && tcu69 backup >"$t69/ub.out" 2>&1
+  ukit69="$(ls "$t69/udest"/timecrate-*.tar.zst.pq 2>/dev/null | head -1)"
+  rm -rf "$t69/umark"
+  if tcu69 restore --local "$ukit69" --to-root --yes --force >"$t69/ur1.out" 2>&1; then
+    no "PQ3 restore --to-root succeeded WITHOUT root-owned signer.pin"
+  elif grep -q 'signer.pin\|pin-signer' "$t69/ur1.out" && [ ! -e "$t69/umark/f" ]; then
+    ok "PQ3 restore --to-root refuses without root-owned signer.pin (pq_sign=)"
+  else
+    no "wrong PQ3 --to-root refusal: $(tail -n 2 "$t69/ur1.out")"
+  fi
+  if tcu69 config pin-signer >"$t69/upin.out" 2>&1 \
+     && grep -q '^pq_sign=' "$r69/etc/signer.pin" \
+     && tcu69 restore --local "$ukit69" --to-root --yes --force >"$t69/ur2.out" 2>&1 \
+     && [ "$(cat "$t69/umark/f" 2>/dev/null)" = pinproof-pq3-69 ]; then
+    ok "GPG-free config pin-signer pins pq_sign= and authorizes PQ3 restore --to-root"
+  else
+    no "PQ3 pinned restore --to-root failed: $(tail -n 2 "$t69/upin.out" "$t69/ur2.out")"
+  fi
+  printf 'pq_sign=%s\n' "0000000000000000000000000000000000000000000000000000000000000000" > "$r69/etc/signer.pin"
+  rm -rf "$t69/umark"
+  tcu69 restore --local "$ukit69" --to-root --yes --force >"$t69/ur3.out" 2>&1 \
+    && no "mismatched pq_sign= pin allowed restore --to-root" \
+    || ok "mismatched pq_sign= in root signer.pin blocks PQ3 restore --to-root"
+  # GPG-free escrow-confirm + harden via TIMECRATE_PQ_ESCROW_KEY_CMD
+  h69="$(getent passwd "$u69" | cut -d: -f6)"
+  cp "$h69/.config/timecrate/pq-secret.pem" "$t69/offbox-pq.pem"; chmod 600 "$t69/offbox-pq.pem"
+  printf '#!/bin/sh\ncat "%s"\n' "$t69/offbox-pq.pem" > "$t69/pq-cmd.sh"; chmod 700 "$t69/pq-cmd.sh"
+  tcu69 escrow-confirm >"$t69/ec.out" 2>&1 \
+    && [ "$(tcu69 keys --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["escrow_confirmed"], d["escrow_state"])')" = "True confirmed" ] \
+    && ok "GPG-free escrow-confirm records PQ escrow cleanly" \
+    || no "GPG-free escrow-confirm failed: $(tail -n 2 "$t69/ec.out")"
+  printf 'SHRED\n' | env -i PATH="$t69/nogpg" HOME=/root TIMECRATE_SYSTEM_CONF="$r69/etc/timecrate.conf" \
+    TIMECRATE_ETC="$r69/etc" TIMECRATE_STAGING="$r69/staging" TIMECRATE_LOCK="$r69/lock" \
+    TIMECRATE_INCLUDE="$r69/etc/include" TIMECRATE_EXCLUDE="$r69/etc/exclude" \
+    TIMECRATE_PQ_ESCROW_KEY_CMD="$t69/pq-cmd.sh" "$TC" harden >"$t69/hd.out" 2>&1 \
+    && [ ! -e "$h69/.config/timecrate/pq-secret.pem" ] \
+    && [ -s "$h69/.config/timecrate/pq-sign-secret.pem" ] \
+    && sleep 1 && tcu69 backup >"$t69/bkhd.out" 2>&1 \
+    && ok "GPG-free harden verifies off-box PQ key, shreds pq-secret.pem, and post-harden PQ3 backup succeeds" \
+    || no "GPG-free harden failed: $(tail -n 3 "$t69/hd.out" "$t69/bkhd.out")"
+fi
+[ "$made69" = 1 ] && userdel -rf "$u69" >/dev/null 2>&1
+
+# g) Quarterly guest (recover-in-vm.sh) recovers Full-PQE PQ3 kit GPG-free and rejects tampered/wrong-signer
+rm -rf /home/ubuntu/timecrate-in /restore /etc/timecrate-capstone-marker /etc/timecrate-capstone-restored
+mkdir -p /home/ubuntu/timecrate-in
+cp "$kit69" /home/ubuntu/timecrate-in/kit.tar.zst.pq
+printf '%s  kit.tar.zst.pq\n' "$(sha256sum "$kit69" | awk '{print $1}')" > /home/ubuntu/timecrate-in/kit.sha256
+cp "$t69/seed.pem" /home/ubuntu/timecrate-in/pq-secret.pem
+cp "$t69/sigpub.pem" /home/ubuntu/timecrate-in/pq-sign-public.pem
+cp "$REPO/deploy/pq-envelope.py" /home/ubuntu/timecrate-in/pq-envelope.py
+out69vm="$(PATH="$t69/nogpg" bash "$REPO/deploy/recover-in-vm.sh" 2>&1)"
+printf '%s' "$out69vm" | grep -q '\[PASS\] kit authenticated (SLH-DSA' \
+  && printf '%s' "$out69vm" | grep -q '\[PASS\] extracted (.*TIMECRATE-MANIFESTS)' \
+  && ok "quarterly guest (recover-in-vm.sh) recovers PQ3 kit GPG-free" \
+  || no "quarterly guest PQ3 recovery failed: $(printf '%s' "$out69vm" | grep -E 'FAIL|PASS|S[0-9]' | head -n 6)"
+# Wrong SLH-DSA pubkey in guest MUST fail before S5 and leave /restore uncreated
+cp "$kit69" /home/ubuntu/timecrate-in/kit.tar.zst.pq
+cp "$t69/att-sig.pub" /home/ubuntu/timecrate-in/pq-sign-public.pem
+rm -rf /restore
+out69bad="$(PATH="$t69/nogpg" bash "$REPO/deploy/recover-in-vm.sh" 2>&1)"
+printf '%s' "$out69bad" | grep -q '\[FAIL\] PQ3 envelope recovery failed' && [ ! -d /restore ] \
+  && ok "quarterly guest rejects PQ3 kit with mismatched SLH-DSA public key before extract" \
+  || no "quarterly guest failed to reject wrong SLH-DSA key: $(printf '%s' "$out69bad" | grep -E 'FAIL|PASS' | head -n 4)"
+rm -rf /home/ubuntu/timecrate-in /restore /etc/timecrate-capstone-marker /etc/timecrate-capstone-restored
+
+# h) Optional Dual-KEM Full PQE (pq-mceliece) when python3-mceliece or mceliece is installed
+if python3 "$REPO/deploy/pq-envelope.py" capabilities 2>/dev/null | grep -q '"mceliece": true'; then
+  tc69 pq init --mceliece >"$t69/mci.out" 2>&1 \
+    && sleep 1 \
+    && TIMECRATE_CRYPTO=pq-mceliece tc69 backup >"$t69/mcb.out" 2>&1 \
+    && mckit69="$(ls -t "$t69/remote"/timecrate-*.tar.zst.pq | head -1)" \
+    && head -n1 "$mckit69" | grep -q 'Classic-McEliece' \
+    && tc69 verify "$mckit69" >"$t69/mcv.out" 2>&1 && grep -q 'VERIFY OK' "$t69/mcv.out" \
+    && ok "Full-PQE Dual-KEM (pq-mceliece: ML-KEM-1024 + Classic-McEliece + SLH-DSA) backup & verify pass" \
+    || no "pq-mceliece Dual-KEM failed: $(tail -2 "$t69/mci.out" "$t69/mcb.out" "$t69/mcv.out")"
+fi
+rm -rf "$t69" "$r69"
 
 echo "==== RESULT: $PASS PASS / $FAIL FAIL ===="
 [ "$FAIL" -eq 0 ]

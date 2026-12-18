@@ -35,7 +35,12 @@ Only the latest tagged release is supported.
     variables are passed only to `rclone`, never to GnuPG, git or other helpers.
   - Post-quantum key material from the account's home is read as the account (`user_cat`) into a
     root-owned `0700` temporary directory before `openssl` or `pq-envelope.py` touches it, so root
-    never traverses user-owned paths.
+    never traverses user-owned paths. In Full PQE postures (`pq` / `pq-mceliece`, default since
+    3.5.0), the backup stream (`tar | zstd | pq-envelope.py`) stays entirely inside root's process
+    boundary — unencrypted archive bytes never cross into an unprivileged GnuPG subprocess.
+  - Temporary secret files created during PQ unwrap/sign are `0600` and zero-overwritten before
+    unlinking; OpenSSL algorithm detection is fail-closed and decapsulation fingerprints are always
+    derived from the private key itself.
   - The backup and monthly drill systemd units run with `NoNewPrivileges=true` (dropping privileges
     via `setpriv`, never `sudo`).
 
@@ -43,20 +48,22 @@ Only the latest tagged release is supported.
   - A kit holds what the include list names, read as root, and the keys a kit is encrypted to
     and signed with are the account's to hold and to choose. So the account can read whatever
     is in a kit: leave out of the include list what that account must not see.
-  - For `restore --to-root`, root does not rely on the user-owned `signing.txt` alone: a root-owned
+  - For `restore --to-root`, root does not rely on user-owned key files alone: a root-owned
     signer pin (`/etc/timecrate/signer.pin`, written by `sudo timecrate config pin-signer`,
-    `escrow-confirm`, or `harden`) pins both GPG and PQ (`SLH-DSA`) signing fingerprints, and
-    `--to-root` requires it (or explicit `TIMECRATE_EXPECT_SIGNER=<fingerprint>`) plus typed
-    `RESTORE` confirmation (or `--yes`).
+    `escrow-confirm`, or `harden`) pins both PQ (`SLH-DSA`) and legacy GPG signing fingerprints, and
+    `--to-root` requires the matching pin (or explicit `TIMECRATE_EXPECT_PQ_SIGNER` /
+    `TIMECRATE_EXPECT_SIGNER`) plus typed `RESTORE` confirmation (or `--yes`).
   - A terminal shared between root and the account is protected from input injection by the
     kernel default (`dev.tty.legacy_tiocsti=0`, Linux 6.2 and later), not by Timecrate.
-- Every kit is encrypted to your public key (AES-256) and signed by a separate key. In `hybrid` and
-  `hybrid-mceliece` postures (`TIMECRATE-PQ2`), the signed GPG kit is wrapped in a streaming
-  chunked AES-256-GCM AEAD envelope keyed by HKDF-SHA512 over `ML-KEM-1024` (and optionally
-  `Classic-McEliece-6960119`) and signed with hash-based `SLH-DSA-SHA2-256f`. Every path that
-  extracts a kit verifies its signature(s) against pinned fingerprints before writing anything. The
-  remote is not trusted: a kit that is unsigned, tampered with, truncated, or signed by another key
-  is refused.
+- In the default Full PQE postures (`pq` and `pq-mceliece`, `TIMECRATE-PQ3`), every kit (`.tar.zst.pq`)
+  is encrypted directly into a streaming chunked AES-256-GCM AEAD envelope keyed by an
+  algorithm+length-framed HKDF-SHA512 combiner over `ML-KEM-1024` (and optionally
+  `Classic-McEliece-6960119`) and signed with a mandatory hash-based `SLH-DSA-SHA2-256f` (FIPS 205)
+  signature verified before decapsulation — zero GPG and zero RSA. Existing legacy `TIMECRATE-PQ2`,
+  `TIMECRATE-PQ1`, and `classic` GPG `.tar.zst.gpg` kits remain fully verifiable and restorable.
+  Every path that extracts a kit verifies its signature(s) against pinned fingerprints before writing
+  anything. The remote is not trusted: a kit that is unsigned, tampered with, truncated, or signed by
+  another key is refused.
 - The decryption key(s), escrow files, keyring and rclone configs are excluded from every kit,
   derived from the live configuration so that an edit to the exclude list cannot re-admit them.
 - The window runs as the user and asks for administrator approval (polkit, `auth_admin` every

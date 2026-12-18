@@ -70,13 +70,14 @@ def SwitchRow(**props):
         row.set_property(name.replace("_", "-"), value)
     return row
 
-# Kits written before 3.0.0 carry the previous name; they are the same series.
-KIT_RE = re.compile(r"(?:timecrate|timemachine)-(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})\.tar\.zst\.gpg$")
+# Kits written before 3.0.0 carry the previous name; 3.5+ Full-PQE kits end in .tar.zst.pq while
+# legacy hybrid/classic kits end in .tar.zst.gpg. All are one chronological series.
+KIT_RE = re.compile(r"(?:timecrate|timemachine)-(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})\.tar\.zst\.(?:pq|gpg)$")
 # `restore` ends with: inspect <dir>/extracted ; RESTORE.md in /usr/share/doc/timecrate ...
 STAGED_RE = re.compile(r"inspect\s+(\S+/extracted)\b")
 # run_async merges stderr into stdout, so `import-key --dry-run`'s fingerprint is identified
-# by shape rather than by position.
-FPR_RE = re.compile(r"^[0-9A-F]{40}$")
+# by shape rather than by position (64-hex SHA-256 for PQ keys, 40-hex uppercase for legacy GPG).
+FPR_RE = re.compile(r"^(?:[0-9A-Fa-f]{64}|[0-9A-F]{40})$")
 # pkexec's own exit codes: 126 = the user dismissed the authentication dialog, 127 = not authorised.
 PKEXEC_CANCELLED, PKEXEC_NOT_AUTHORISED = 126, 127
 # How far a kit may differ from the one before it before the row says so. Backups of a machine's
@@ -1114,48 +1115,60 @@ class ImportKeyDialog(Adw.Dialog):
         self.key_path = None
         self.signing_path = None
         self.pq_key_path = None
+        self.mceliece_path = None
         self.pq_sign_path = None
         self._temp = None
 
         page = Adw.PreferencesPage()
         group = Adw.PreferencesGroup(
-            description="The secret key from your escrow — a file, or the armored text from the "
-                        "printed recovery sheet. It starts with BEGIN PGP PRIVATE KEY BLOCK.")
+            description="The secret key from your escrow — pq-secret.pem (or the compact seed-only "
+                        "PEM block from your printed recovery sheet), or a legacy GPG secret key.")
         page.add(group)
 
-        self.file_row = ActionRow(title="Key file", subtitle="none chosen")
+        self.file_row = ActionRow(
+            title="Secret key file",
+            subtitle="pq-secret.pem, mceliece-secret.pem, or legacy GPG .asc")
         self.file_row.set_subtitle_selectable(True)
         pick = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER)
         pick.connect("clicked", lambda *_: self._choose("key"))
         self.file_row.add_suffix(pick)
         group.add(self.file_row)
 
-        self.sign_row = ActionRow(
-            title="Signing public key",
-            subtitle="optional — without it a restore can decrypt but not authenticate")
-        self.sign_row.set_subtitle_selectable(True)
-        pick2 = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER)
-        pick2.connect("clicked", lambda *_: self._choose("signing"))
-        self.sign_row.add_suffix(pick2)
-        group.add(self.sign_row)
+        self.mceliece_row = ActionRow(
+            title="Classic McEliece secret key",
+            subtitle="optional — mceliece-secret.pem (for Dual-KEM Full PQE or PQ2 backups)")
+        self.mceliece_row.set_subtitle_selectable(True)
+        pick_mc = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER)
+        pick_mc.connect("clicked", lambda *_: self._choose("mceliece"))
+        self.mceliece_row.add_suffix(pick_mc)
+        group.add(self.mceliece_row)
+
+        self.pq_sign_row = ActionRow(
+            title="SLH-DSA signing public key",
+            subtitle="optional — pq-sign-public.pem (authenticates Full PQE and PQ2 kits)")
+        self.pq_sign_row.set_subtitle_selectable(True)
+        pick4 = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER)
+        pick4.connect("clicked", lambda *_: self._choose("pq_sign"))
+        self.pq_sign_row.add_suffix(pick4)
+        group.add(self.pq_sign_row)
 
         self.pq_key_row = ActionRow(
-            title="Post-quantum secret key",
-            subtitle="optional — pq-secret.pem (needed for hybrid PQ2/PQ1 backups)")
+            title="Additional ML-KEM secret key",
+            subtitle="optional — pq-secret.pem (when primary file above is a legacy GPG key)")
         self.pq_key_row.set_subtitle_selectable(True)
         pick3 = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER)
         pick3.connect("clicked", lambda *_: self._choose("pq_key"))
         self.pq_key_row.add_suffix(pick3)
         group.add(self.pq_key_row)
 
-        self.pq_sign_row = ActionRow(
-            title="Post-quantum signing public key",
-            subtitle="optional — pq-sign-public.pem (for PQ2 SLH-DSA verification)")
-        self.pq_sign_row.set_subtitle_selectable(True)
-        pick4 = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER)
-        pick4.connect("clicked", lambda *_: self._choose("pq_sign"))
-        self.pq_sign_row.add_suffix(pick4)
-        group.add(self.pq_sign_row)
+        self.sign_row = ActionRow(
+            title="Legacy GPG signing public key",
+            subtitle="optional — only needed to authenticate pre-3.5 GPG backups")
+        self.sign_row.set_subtitle_selectable(True)
+        pick2 = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER)
+        pick2.connect("clicked", lambda *_: self._choose("signing"))
+        self.sign_row.add_suffix(pick2)
+        group.add(self.sign_row)
 
         paste = Adw.PreferencesGroup(title="…or paste it")
         page.add(paste)
@@ -1180,10 +1193,11 @@ class ImportKeyDialog(Adw.Dialog):
 
     def _choose(self, which):
         titles = {
-            "key": "Escrowed secret key",
-            "signing": "Signing public key",
-            "pq_key": "Post-quantum secret key (PEM)",
-            "pq_sign": "Post-quantum signing public key (PEM)",
+            "key": "Escrowed secret key (PEM or legacy GPG)",
+            "signing": "Legacy GPG signing public key",
+            "pq_key": "Post-quantum ML-KEM secret key (PEM)",
+            "mceliece": "Classic McEliece secret key (PEM)",
+            "pq_sign": "Post-quantum SLH-DSA signing public key (PEM)",
         }
         dialog = Gtk.FileDialog()
         dialog.set_title(titles.get(which, "Choose a key file"))
@@ -1199,6 +1213,9 @@ class ImportKeyDialog(Adw.Dialog):
             elif which == "pq_key":
                 self.pq_key_path = path
                 self.pq_key_row.set_subtitle(path)
+            elif which == "mceliece":
+                self.mceliece_path = path
+                self.mceliece_row.set_subtitle(path)
             elif which == "pq_sign":
                 self.pq_sign_path = path
                 self.pq_sign_row.set_subtitle(path)
@@ -1217,7 +1234,8 @@ class ImportKeyDialog(Adw.Dialog):
         if not text:
             return None
         self._cleanup()
-        fd, path = tempfile.mkstemp(prefix="timecrate-import-", suffix=".asc")
+        suffix = ".asc" if "PGP" in text[:80] else ".pem"
+        fd, path = tempfile.mkstemp(prefix="timecrate-import-", suffix=suffix)
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text + "\n")
@@ -1235,7 +1253,7 @@ class ImportKeyDialog(Adw.Dialog):
     def _validate(self):
         path = self._source_path()
         if not path:
-            self.window.report("Choose a key file, or paste the armored key text.")
+            self.window.report("Choose a key file, or paste the PEM or armored key text.")
             return
         self.check.set_sensitive(False)
 
@@ -1243,7 +1261,7 @@ class ImportKeyDialog(Adw.Dialog):
             self.check.set_sensitive(True)
             if not ok:
                 self._cleanup()
-                # the CLI's refusals name the reason (public-only, non-RSA, expired); show it
+                # the CLI's refusals name the reason (public-only, wrong algorithm, expired); show it
                 self.window.report(self.window._clean(out.strip().splitlines()[-1])
                                    if out.strip() else "Could not read that key.")
                 return
@@ -1261,7 +1279,12 @@ class ImportKeyDialog(Adw.Dialog):
         run_async([TC, "import-key", path, "--dry-run"], done)
 
     def _confirm(self, path, fpr):
-        pretty = " ".join(fpr[i:i + 4] for i in range(0, len(fpr), 4)) or "(unknown)"
+        if len(fpr) == 64:
+            pretty = "%s\n%s" % (
+                " ".join(fpr[i:i + 8] for i in range(0, 32, 8)),
+                " ".join(fpr[i:i + 8] for i in range(32, 64, 8)))
+        else:
+            pretty = " ".join(fpr[i:i + 4] for i in range(0, len(fpr), 4)) or "(unknown)"
         dialog = Adw.AlertDialog(
             heading="Import this key?",
             body="Fingerprint\n%s\n\nCheck it against your escrow sheet. Backups made from now "
@@ -1281,6 +1304,8 @@ class ImportKeyDialog(Adw.Dialog):
                 args += ["--signing-pub", self.signing_path]
             if self.pq_key_path:
                 args += ["--pq-key", self.pq_key_path]
+            if self.mceliece_path:
+                args += ["--mceliece-key", self.mceliece_path]
             if self.pq_sign_path:
                 args += ["--pq-signing-pub", self.pq_sign_path]
 
@@ -2136,21 +2161,32 @@ class KeysPage(Adw.PreferencesPage):
 
         crypto = Adw.PreferencesGroup(
             title="Encryption",
-            description="PQ2 wraps each new archive in AES-256-GCM with ML-KEM-1024 and "
-                        "SLH-DSA signatures. Older archives stay readable in every mode.")
+            description="Full post-quantum encryption (TIMECRATE-PQ3) wraps each new archive in "
+                        "streaming AES-256-GCM with ML-KEM-1024 and mandatory SLH-DSA signatures. "
+                        "Older PQ2, PQ1, and GPG archives stay readable in every mode.")
         self.add(crypto)
         self.crypto_row = ComboRow(
-            title="Algorithm",
+            title="Posture",
             subtitle="Applies to new backups; change any time")
         crypto_model = Gtk.StringList()
-        crypto_model.append("Classic")
-        crypto_model.append("Hybrid PQ2")
-        crypto_model.append("Dual-KEM PQ2")
+        crypto_model.append("Full PQE (ML-KEM-1024)")
+        crypto_model.append("Full PQE Dual-KEM (ML-KEM + McEliece)")
         self.crypto_row.set_model(crypto_model)
         self.crypto_row.set_selected(0)
         self._crypto_guard = False
         self.crypto_row.connect("notify::selected", lambda *_: self._crypto_changed())
         crypto.add(self.crypto_row)
+
+        self.legacy_crypto_row = ActionRow(
+            title="Legacy encryption posture active",
+            subtitle="")
+        self.legacy_crypto_row.add_prefix(Gtk.Image.new_from_icon_name("dialog-warning-symbolic"))
+        self.btn_switch_pqe = Gtk.Button(label="Switch to Full PQE", valign=Gtk.Align.CENTER)
+        self.btn_switch_pqe.add_css_class("suggested-action")
+        self.btn_switch_pqe.connect("clicked", lambda *_: self._switch_to_full_pqe())
+        self.legacy_crypto_row.add_suffix(self.btn_switch_pqe)
+        self.legacy_crypto_row.set_visible(False)
+        crypto.add(self.legacy_crypto_row)
 
         self.r_pq, self.p_pq = self._pill(crypto, "Post-quantum keys", "channel-secure-symbolic")
         pq_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
@@ -2174,7 +2210,7 @@ class KeysPage(Adw.PreferencesPage):
         enc_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
                            valign=Gtk.Align.CENTER)
         self.btn_import = Gtk.Button(label="Import…")
-        self.btn_import.set_tooltip_text("Restore an existing escrowed GPG identity onto this machine")
+        self.btn_import.set_tooltip_text("Restore an escrowed PQ or legacy GPG identity onto this machine")
         self.btn_import.connect("clicked", lambda *_: self._import())
         self.btn_export = Gtk.Button(label="Export…")
         self.btn_export.set_tooltip_text("Write the secret key out to move off this machine")
@@ -2209,7 +2245,7 @@ class KeysPage(Adw.PreferencesPage):
         self.add(rec)
         sheet_row = ActionRow(
             title="Recovery sheet",
-            subtitle="Printable keys (GPG + PQ) and recovery steps for off-machine storage")
+            subtitle="Printable recovery sheet (compact PQ seed, QR codes, and break-glass steps)")
         sheet_row.add_prefix(Gtk.Image.new_from_icon_name("document-save-symbolic"))
         sheet_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
                              valign=Gtk.Align.CENTER)
@@ -2281,8 +2317,11 @@ class KeysPage(Adw.PreferencesPage):
     def _render(self):
         k = self.keys
         fpr = k.get("encryption_fpr") or ""
+        pqfpr = k.get("pq_fpr") or ""
+        mcfpr = k.get("mceliece_fpr") or ""
+        has_any_id = bool(pqfpr or fpr)
         w = self.window
-        if not fpr and not k.get("keyring_readable", True):
+        if not has_any_id and not k.get("keyring_readable", True):
             cfg_dir = k.get("config_dir") or "the key store"
             self.r_enc.set_subtitle(
                 "cannot be read by this account — %s is owned by %s"
@@ -2302,51 +2341,81 @@ class KeysPage(Adw.PreferencesPage):
                 "sudo chown -hR %s: %s" % (GLib.get_user_name(), cfg_dir))
             self.hint.set_visible(True)
             return
-        if not fpr:
+
+        crypto_mode = k.get("crypto") or ("pq" if pqfpr else "classic")
+        if not has_any_id:
             self.r_enc.set_subtitle("none — this machine cannot back up or restore yet")
             w._set_pill(self.p_enc, "MISSING", "error")
-        elif k.get("encryption_secret_present"):
-            self.r_enc.set_subtitle(fpr)
-            w._set_pill(self.p_enc, "CAN DECRYPT", "success")
+            encrypt_only = False
+        elif pqfpr:
+            enc_parts = ["ML-KEM-1024 %s…" % pqfpr[:16]]
+            if mcfpr:
+                enc_parts.append("McEliece %s…" % mcfpr[:12])
+            if fpr:
+                enc_parts.append("legacy GPG %s…" % fpr[:16])
+            self.r_enc.set_subtitle(" · ".join(enc_parts))
+            pq_can_dec = bool(k.get("pq_secret_present")) and (
+                crypto_mode != "pq-mceliece" or not mcfpr or bool(k.get("mceliece_secret_present"))
+            )
+            if pq_can_dec:
+                w._set_pill(self.p_enc, "CAN DECRYPT", "success")
+                encrypt_only = False
+            else:
+                w._set_pill(self.p_enc, "ENCRYPT ONLY", "warning")
+                encrypt_only = True
         else:
-            self.r_enc.set_subtitle(fpr)
-            # not an error: this is what `harden` is for. But it does mean no restore from here.
-            w._set_pill(self.p_enc, "ENCRYPT ONLY", "warning")
+            self.r_enc.set_subtitle("%s (legacy GPG)" % fpr)
+            if k.get("encryption_secret_present"):
+                w._set_pill(self.p_enc, "CAN DECRYPT", "success")
+                encrypt_only = False
+            else:
+                w._set_pill(self.p_enc, "ENCRYPT ONLY", "warning")
+                encrypt_only = True
 
         sfpr = k.get("signing_fpr") or ""
         pq_sfpr = k.get("pq_sig_fpr") or ""
         pinned = k.get("signer_pinned")
-        if not sfpr:
-            sign_text = "none — archives from this machine would be unsigned"
-        elif k.get("signing_public_present"):
-            sign_text = "%s — signatures verified here" % sfpr
-        else:
-            sign_text = ("%s — public half MISSING, so restores here cannot authenticate an archive"
-                         % sfpr)
         if pq_sfpr:
-            sign_text += " · SLH-DSA %s…" % pq_sfpr[:12]
-        if sfpr and pinned is True:
+            if k.get("pq_sig_public_present", True):
+                sign_text = "SLH-DSA %s… — signatures verified here" % pq_sfpr[:16]
+            else:
+                sign_text = ("SLH-DSA %s… — public half MISSING, so restores here cannot "
+                             "authenticate an archive" % pq_sfpr[:16])
+            if sfpr:
+                sign_text += " · legacy GPG %s…" % sfpr[:12]
+        elif sfpr:
+            if k.get("signing_public_present"):
+                sign_text = "%s (legacy GPG) — signatures verified here" % sfpr
+            else:
+                sign_text = ("%s (legacy GPG) — public half MISSING, so restores here cannot "
+                             "authenticate an archive" % sfpr)
+        else:
+            sign_text = "none — archives from this machine cannot be authenticated"
+        if (pq_sfpr or sfpr) and pinned is True:
             sign_text += " · root-pinned"
-        elif sfpr and pinned is False:
+        elif (pq_sfpr or sfpr) and pinned is False:
             sign_text += " · not root-pinned"
         self.r_sign.set_subtitle(sign_text)
-        self.btn_pin_signer.set_sensitive(bool(sfpr))
+        self.btn_pin_signer.set_sensitive(bool(pq_sfpr or sfpr))
         self.btn_pin_signer.set_label("Refresh pin" if pinned else "Pin")
 
-        pqfpr = k.get("pq_fpr") or ""
-        mcfpr = k.get("mceliece_fpr") or ""
         state = k.get("escrow_state", "none")
-        escrow_mismatch = (
-            (k.get("escrow_fpr") and fpr and k.get("escrow_fpr") != fpr)
-            or (k.get("escrow_pq_fpr") and pqfpr and k.get("escrow_pq_fpr") != pqfpr)
-            or (k.get("escrow_mceliece_fpr") and mcfpr and k.get("escrow_mceliece_fpr") != mcfpr)
-        )
-        if state == "confirmed" and not escrow_mismatch and k.get("escrow_fpr") == fpr:
+        if "escrow_confirmed" in k:
+            escrow_ok = bool(k.get("escrow_confirmed"))
+        else:
+            escrow_mismatch = (
+                (k.get("escrow_fpr") and fpr and k.get("escrow_fpr") != fpr)
+                or (k.get("escrow_pq_fpr") and pqfpr and k.get("escrow_pq_fpr") != pqfpr)
+                or (k.get("escrow_mceliece_fpr") and mcfpr and k.get("escrow_mceliece_fpr") != mcfpr)
+            )
+            escrow_ok = (state == "confirmed" and not escrow_mismatch
+                         and (not fpr or k.get("escrow_fpr") == fpr))
+        if state == "confirmed" and escrow_ok:
             when = (k.get("escrow_when") or "")[:10]
             self.r_escrow.set_subtitle(
-                ("confirmed %s for this key" % when) if when else "confirmed for this key")
+                ("confirmed %s for this key set" % when) if when else "confirmed for this key set")
             w._set_pill(self.p_escrow, "CONFIRMED", "success")
-        elif state == "confirmed":
+        elif state in ("stale", "confirmed"):
             self.r_escrow.set_subtitle(
                 "confirmed for %s, which does not match the current key set"
                 % (k.get("escrow_fpr") or "?"))
@@ -2371,7 +2440,7 @@ class KeysPage(Adw.PreferencesPage):
                                    % (pqfpr[:16], mc_part))
             w._set_pill(self.p_pq, "ESCROW ONLY", "warning")
         else:
-            self.r_pq.set_subtitle("none — hybrid backups need one (Encryption section)")
+            self.r_pq.set_subtitle("none — Full PQE backups require ML-KEM-1024 and SLH-DSA keys")
             w._set_pill(self.p_pq, "NOT SET UP", "warning")
 
         mc_avail = bool(self.pq.get("mceliece"))
@@ -2385,20 +2454,26 @@ class KeysPage(Adw.PreferencesPage):
             self.btn_pq.set_label("Generated")
             self.btn_pq.set_sensitive(False)
 
-        crypto_mode = k.get("crypto") or "classic"
+        is_legacy = crypto_mode in ("classic", "hybrid", "hybrid-mceliece", "hybrid-pq1")
         self._crypto_guard = True
-        if crypto_mode == "hybrid-mceliece":
-            self.crypto_row.set_selected(2)
-        elif crypto_mode in ("hybrid", "hybrid-pq1"):
-            self.crypto_row.set_selected(1)
-        else:
-            self.crypto_row.set_selected(0)
+        self.crypto_row.set_selected(1 if crypto_mode == "pq-mceliece" else 0)
         self._crypto_guard = False
+        if is_legacy:
+            self.crypto_row.set_subtitle(
+                "Currently on legacy '%s' — switch to Full PQE below" % crypto_mode)
+            self.legacy_crypto_row.set_subtitle(
+                "Legacy '%s' uses GPG/RSA; switch to Full PQE (TIMECRATE-PQ3). Older kits stay readable."
+                % crypto_mode)
+            self.legacy_crypto_row.set_visible(True)
+        else:
+            self.crypto_row.set_subtitle("Applies to new backups; change any time")
+            self.legacy_crypto_row.set_visible(False)
 
-        self.btn_export.set_sensitive(bool(k.get("encryption_secret_present")))
-        self.btn_verify.set_sensitive(bool(fpr))
+        self.btn_export.set_sensitive(
+            bool(k.get("pq_secret_present") or k.get("encryption_secret_present")))
+        self.btn_verify.set_sensitive(has_any_id)
         self.btn_pq_import.set_sensitive(True)
-        if fpr and not k.get("encryption_secret_present"):
+        if encrypt_only:
             self.hint.set_title("This machine is encrypt-only")
             self.hint.set_subtitle(
                 "The secret key was removed by harden, or was never imported. Restoring here "
@@ -2459,9 +2534,11 @@ class KeysPage(Adw.PreferencesPage):
         run_async([TC, "verify-key"], done)
 
     def _export(self):
+        use_pq = bool(self.keys.get("pq_secret_present"))
         dialog = Gtk.FileDialog()
-        dialog.set_title("Export the secret key")
-        dialog.set_initial_name("timecrate-secret.asc")
+        dialog.set_title("Export the post-quantum secret key" if use_pq
+                         else "Export the legacy GPG secret key")
+        dialog.set_initial_name("pq-secret.pem" if use_pq else "timecrate-secret.asc")
 
         def picked(source, result):
             try:
@@ -2477,7 +2554,9 @@ class KeysPage(Adw.PreferencesPage):
                 else:
                     self.window.report(self.window._clean(last) or "Export failed.")
 
-            run_async([TC, "export-key", "--out", path], done)
+            cmd = ([TC, "pq", "export", "--out", path] if use_pq
+                   else [TC, "export-key", "--out", path])
+            run_async(cmd, done)
 
         dialog.save(self.window, None, picked)
 
@@ -2514,32 +2593,42 @@ class KeysPage(Adw.PreferencesPage):
         if self._crypto_guard:
             return
         selected = self.crypto_row.get_selected()
-        value = {0: "classic", 1: "hybrid", 2: "hybrid-mceliece"}.get(selected, "classic")
+        value = {0: "pq", 1: "pq-mceliece"}.get(selected, "pq")
+        self._apply_crypto(value)
+
+    def _switch_to_full_pqe(self):
+        self._crypto_guard = True
+        self.crypto_row.set_selected(0)
+        self._crypto_guard = False
+        self._apply_crypto("pq")
+
+    def _apply_crypto(self, value):
         try:
             path = write_user_config({"TIMECRATE_CRYPTO": value})
         except OSError as exc:
             self.window.report("Could not save the encryption setting: %s" % exc)
             return
         self.keys["crypto"] = value
+        self.legacy_crypto_row.set_visible(False)
+        self.crypto_row.set_subtitle("Applies to new backups; change any time")
         labels = {
-            "classic": "Classic",
-            "hybrid": "Hybrid PQ2 (post-quantum)",
-            "hybrid-mceliece": "Dual-KEM PQ2 (ML-KEM + Classic McEliece)",
+            "pq": "Full PQE (ML-KEM-1024 + SLH-DSA)",
+            "pq-mceliece": "Full PQE Dual-KEM (ML-KEM + Classic McEliece)",
         }
-        self.window.log_line("encryption algorithm set to %s (written to %s)" % (value, path))
-        self.window.toast("Encryption: %s" % labels[value])
-        if value == "hybrid" and not self.keys.get("pq_fpr"):
+        self.window.log_line("encryption posture set to %s (written to %s)" % (value, path))
+        self.window.toast("Encryption: %s" % labels.get(value, value))
+        if not self.keys.get("pq_fpr") or not self.keys.get("pq_sig_fpr"):
             self.window.report(
-                "Hybrid PQ2 is on, but there is no post-quantum key yet — click Generate in the "
-                "Encryption section, then download a fresh recovery sheet.")
-        elif value == "hybrid-mceliece" and not self.keys.get("mceliece_fpr"):
+                "Full PQE is on, but ML-KEM-1024 / SLH-DSA keys are not ready yet — click "
+                "Generate in the Encryption section, then download a fresh recovery sheet.")
+        elif value == "pq-mceliece" and not self.keys.get("mceliece_fpr"):
             if self.pq.get("mceliece"):
                 self.window.report(
-                    "Dual-KEM PQ2 is on, but there is no Classic McEliece key yet — click "
+                    "Full PQE Dual-KEM is on, but there is no Classic McEliece key yet — click "
                     "Add McEliece in the Encryption section, then download a fresh recovery sheet.")
             else:
                 self.window.report(
-                    "Dual-KEM PQ2 needs the mceliece or python3-mceliece package installed "
+                    "Full PQE Dual-KEM needs the mceliece or python3-mceliece package installed "
                     "(sudo apt install mceliece python3-mceliece), then run timecrate pq init --mceliece.")
         self.window.refresh()
 
@@ -3001,7 +3090,7 @@ class Window(Adw.ApplicationWindow):
             "Restore to /…", self.confirm_restore_to_root, destructive=True)
         self.btn_break_glass = self._check_row(
             self.checks_expander, "Break-glass recovery",
-            "Recover from a local kit file and print raw gpg and tar commands.",
+            "Recover from a local kit file and print raw OpenSSL/PQ, zstd, and tar commands.",
             "Break Glass…", self.choose_break_glass)
         group.add(self.checks_expander)
 
@@ -3069,9 +3158,10 @@ class Window(Adw.ApplicationWindow):
                  "Security ▸ Import lets a rebuilt machine take back its identity from the "
                  "escrowed key, and Check proves this machine can read the backups.\n\n"
                  "<b>If this application will not run</b>\n"
-                 "Recovery deliberately needs nothing but <tt>gpg</tt>, <tt>zstd</tt> and "
-                 "<tt>tar</tt>. <tt>timecrate break-glass &lt;kit&gt;</tt> prints those raw "
-                 "commands and runs them; the printed steps work with this tool uninstalled.\n\n"
+                 "Recovery deliberately needs nothing but <tt>openssl</tt> (via "
+                 "<tt>pq-envelope.py</tt>), <tt>zstd</tt> and <tt>tar</tt> (plus <tt>gpg</tt> only "
+                 "for legacy pre-3.5 kits). <tt>timecrate break-glass &lt;kit&gt;</tt> prints those "
+                 "raw commands and runs them; the printed steps work with this tool uninstalled.\n\n"
                  "<b>Documentation</b>\n"
                  "<tt>man timecrate</tt>, and the restore and break-glass guides in\n"
                  "<tt>/usr/share/doc/timecrate/</tt>\n"
@@ -3597,7 +3687,7 @@ class Window(Adw.ApplicationWindow):
             except ValueError:
                 return
             self.keys = keys
-            if keys.get("encryption_fpr") or self._first_run_shown:
+            if keys.get("pq_fpr") or keys.get("encryption_fpr") or self._first_run_shown:
                 return
             if not keys.get("keyring_readable", True):
                 # cannot see a key is not the same as not having one. Offering to generate here
@@ -3730,13 +3820,15 @@ class Window(Adw.ApplicationWindow):
 
         # Concise idle summary inside the Run card (replaces non-actionable read-only cards).
         crypto_labels = {
-            "hybrid-mceliece": "Dual-KEM PQ2",
-            "hybrid": "PQ2 Hybrid",
-            "hybrid-pq1": "PQ1 Legacy",
-            "classic": "Classic",
+            "pq": "Full PQE",
+            "pq-mceliece": "Full PQE (Dual-KEM)",
+            "hybrid-mceliece": "Legacy Dual-KEM PQ2",
+            "hybrid": "Legacy PQ2 Hybrid",
+            "hybrid-pq1": "Legacy PQ1",
+            "classic": "Legacy Classic",
         }
         parts = [data.get("remote") or "No remote configured"]
-        parts.append(crypto_labels.get(data.get("crypto") or "classic", "Classic"))
+        parts.append(crypto_labels.get(data.get("crypto") or "pq", "Full PQE"))
         if "PASSED" in drill_last:
             parts.append("Drill passed")
         elif "FAILED" in drill_last:

@@ -1,3 +1,32 @@
+timecrate (3.5.0) resolute; urgency=medium
+
+  * Migrate default encryption off RSA-4096 GPG hybrid to Full Post-Quantum
+    Encryption (TIMECRATE-PQ3, .tar.zst.pq): pure post-quantum ML-KEM-1024
+    (or Dual-KEM ML-KEM-1024 + Classic-McEliece-6960119 via pq-mceliece),
+    algorithm+length-framed HKDF-SHA512 KEM combiner, streaming chunked
+    AES-256-GCM AEAD binding header digest as AAD, and mandatory hash-based
+    SLH-DSA-SHA2-256f signatures verified before decapsulation.
+  * Retire GPG/RSA from new installs (`init`), the root backup pipeline
+    (unencrypted archive bytes no longer cross into an unprivileged GPG
+    subprocess), and `timecrate-gui` posture selection; move gnupg/gpg-agent
+    to Recommends so minimal installations can operate completely GPG-free.
+  * Preserve 100% read, verify, restore, recovery-drill, capstone, and
+    break-glass backward compatibility across existing TIMECRATE-PQ2,
+    TIMECRATE-PQ1, classic GPG, and pre-3.0 timemachine-* kits as one
+    chronological series (.tar.zst.pq + .tar.zst.gpg).
+  * Add compact seed-only ML-KEM-1024 export (`pq export --seed-only`,
+    172-byte PEM) and QR-friendly Full-PQE recovery sheets (`escrow-doc`).
+  * Harden PQ key validation (fail-closed algorithm detection, secret-derived
+    fingerprint verification, duplicate-KEM rejection, zero-overwritten
+    temporary secret files), enforce root-pinned SLH-DSA verification for
+    `restore --to-root`, and extend SSH/command off-box escrow checks and
+    capstone VM recovery for Full PQE and Classic McEliece.
+  * Update timecrate-gui for Full PQE postures, legacy-posture migration
+    prompt, PQ-first key management and import/export, and mixed .pq/.gpg
+    backup lists.
+
+ -- NorviTech <apt@globalentry.systems>  Fri, 18 Dec 2026 13:01:30 +0000
+
 timecrate (3.4.0) resolute; urgency=medium
 
   * Replace the non-actionable Status and Encryption cards on the

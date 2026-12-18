@@ -41,8 +41,9 @@ A rebuilt machine gets its packages from the manifest and the rest from the kit.
 ## What it does
 
 **One small kit a night.** `tar` over the paths you list, `zstd` with a long window on every core,
-then GnuPG: encrypted to your key with AES-256 and signed by a separate key. The kit goes to any
-rclone remote — Dropbox, Google Drive, B2, S3, SFTP — or to a folder on an attached drive or a
+then Full Post-Quantum Encryption (`TIMECRATE-PQ3`, `.tar.zst.pq`): encrypted with `ML-KEM-1024`
+and streaming AES-256-GCM AEAD, and signed by a standalone `SLH-DSA-SHA2-256f` key. The kit goes to
+any rclone remote — Dropbox, Google Drive, B2, S3, SFTP — or to a folder on an attached drive or a
 mounted share, and, if you want 3-2-1, is mirrored to a second place.
 
 **Restores check before they write.** Every path that extracts a kit verifies its signature before
@@ -50,20 +51,24 @@ a single byte lands on disk, so someone with write access to your remote cannot 
 that a restore would unpack as root. Restoring a kit older than the newest one recorded needs
 `--force`, because an old kit carries a perfectly valid signature.
 
-**Recovery needs nothing from this project.** A kit opens with `gpg`, `zstd` and `tar`, and the
-steps are on a printable sheet together with the key ([BREAK-GLASS.md](docs/BREAK-GLASS.md)).
-Since 3.1.0 the sheet also downloads as a PDF, and Google Drive is a direct sign-in
-destination (`remote connect --provider drive`, with the folder picked in the window).
+**Recovery needs nothing installed from this package.** A Full-PQE kit opens with standard OpenSSL
+3.5+ (via the self-contained `pq-envelope.py`), `zstd` and `tar` — zero GnuPG required — and legacy
+pre-3.5 `.tar.zst.gpg` kits open with `gpg`, `zstd` and `tar`. The exact commands are on a printable
+sheet together with your escrowed keys ([BREAK-GLASS.md](docs/BREAK-GLASS.md)). Since 3.1.0 the
+sheet also downloads as a PDF, and Google Drive is a direct sign-in destination
+(`remote connect --provider drive`, with the folder picked in the window).
 
-**Post-quantum hybrid kits (`TIMECRATE-PQ2`, 3.3.0).** With `TIMECRATE_CRYPTO=hybrid`, each new kit
-is the ordinary signed GPG kit wrapped inline in a streaming post-quantum authenticated envelope:
-`ML-KEM-1024` + HKDF-SHA512 + chunked AES-256-GCM AEAD (binding the full header as AAD) + a
-standalone hash-based `SLH-DSA-SHA2-256f` post-quantum signature verified before decapsulation —
-using only standard system OpenSSL 3.5+ and `libcrypto`. With optional `mceliece` /
-`python3-mceliece` packages installed, `TIMECRATE_CRYPTO=hybrid-mceliece` combines lattice
+**Full Post-Quantum Encryption (`TIMECRATE-PQ3`, default since 3.5.0).** With the default
+`TIMECRATE_CRYPTO=pq`, each new kit (`.tar.zst.pq`) streams `tar | zstd` directly into an
+authenticated post-quantum envelope with zero GPG and zero RSA: `ML-KEM-1024` (FIPS 203) +
+algorithm/length-framed HKDF-SHA512 + chunked AES-256-GCM AEAD (binding the full header digest as
+AAD) + a mandatory hash-based `SLH-DSA-SHA2-256f` (FIPS 205) signature verified before decapsulation
+— using only standard system OpenSSL 3.5+ and `libcrypto`. With optional `mceliece` /
+`python3-mceliece` packages installed, `TIMECRATE_CRYPTO=pq-mceliece` combines lattice
 (`ML-KEM-1024`) and code-based (`Classic-McEliece-6960119`) KEMs in one envelope for
-algorithm-family diversity. All recovery keys ride on the escrow sheet, and classic and legacy
-`TIMECRATE-PQ1` kits stay readable in every posture.
+algorithm-family diversity. Compact 172-byte seed-only ML-KEM keys fit in a single scannable QR code
+on the recovery sheet, and all earlier `TIMECRATE-PQ2`, `TIMECRATE-PQ1`, and `classic` `.tar.zst.gpg`
+kits remain 100% readable in every posture.
 
 **It proves itself on a schedule.** A monthly drill imports only the escrowed key into an empty
 keyring and decrypts a real kit from the remote, then authenticates every other kit there. A
@@ -120,9 +125,11 @@ Upgrading a machine that runs the packages from before 3.0.0? Follow
    machines sending to one folder would count, prune and try to verify each other's kits.
 
    For a second copy somewhere else: `timecrate remote set-mirror <remote:path>|<folder>`.
-3. **Make the keys**, as that user: `timecrate init`. Then escrow the secret key **off this machine**
-   — `timecrate escrow-doc` writes a printable sheet with a QR code, `timecrate export-key` a file.
-   It is deliberately not in the backups: without an escrowed copy, the kits are unrecoverable.
+3. **Make the keys**, as that user: `timecrate init` (or `timecrate init --mceliece` for Dual-KEM).
+   Then escrow the secret key(s) **off this machine** — `timecrate escrow-doc` writes a printable
+   sheet with scannable QR codes (including a compact 172-byte ML-KEM seed PEM), and
+   `timecrate pq export --out pq-secret.pem` writes a key file. Secret keys are deliberately never
+   in the backups: without an escrowed copy, the kits are unrecoverable.
 4. **Prove it**: `sudo timecrate backup`, then `sudo timecrate recovery-drill`, then
    `sudo timecrate escrow-confirm`.
 5. **Hear about failures**: set `TIMECRATE_ALERT_CMD` (below) and run `sudo timecrate alerts test`.
@@ -149,14 +156,15 @@ instead of adding another. Exit 0 means delivered. For example, to mail yourself
 mail -s "[$1] $2" you@example.com
 ```
 
-`TIMECRATE_ESCROW_KEY_CMD` works the same way for the escrowed key: a command that prints it from
-your password manager or secret store lets the drill prove the off-box copy, and lets
-`timecrate harden` check it before removing the on-box one.
+`TIMECRATE_PQ_ESCROW_KEY_CMD` (plus optional `TIMECRATE_MCELIECE_ESCROW_KEY_CMD` for Dual-KEM, and
+`TIMECRATE_ESCROW_KEY_CMD` for legacy GPG) works the same way for escrowed keys: a command that
+prints the key from your password manager or secret store lets the drill prove the off-box copy,
+and lets `timecrate harden` check it before removing the on-box one.
 
 ## Documentation
 
 - [docs/RESTORE.md](docs/RESTORE.md): rebuilding a machine from a kit, in order
-- [docs/BREAK-GLASS.md](docs/BREAK-GLASS.md): recovery with nothing but gpg, zstd and tar
+- [docs/BREAK-GLASS.md](docs/BREAK-GLASS.md): recovery without Timecrate installed (Full PQE + legacy GPG)
 - [docs/MIGRATING.md](docs/MIGRATING.md): moving from the packages before 3.0.0
 - `man timecrate`, `man timecrate-gui`: every command, setting and file
 - [CHANGELOG.md](CHANGELOG.md): one entry per release

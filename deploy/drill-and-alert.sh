@@ -35,6 +35,7 @@ USER_HOME="$(getent passwd "$TC_USER" | cut -d: -f6)"
 CONF_DIR="${TIMECRATE_CONF:-$USER_HOME/.config/timecrate}"
 SEC="$CONF_DIR/timecrate-secret.asc"
 PQ_SEC="${TIMECRATE_PQ_SECRET:-$CONF_DIR/pq-secret.pem}"
+MC_SEC="${TIMECRATE_MCELIECE_SECRET:-$CONF_DIR/mceliece-secret.pem}"
 
 # Drop privileges without sudo (so timecrate-drill.service can enforce NoNewPrivileges=true)
 # and strip root-only /etc/timecrate.env secrets before running as $TC_USER.
@@ -54,23 +55,24 @@ asuser(){
 }
 ssh_sq(){ printf "'%s'" "${1//\'/\'\\\'\'}"; }
 
-TMPKEY="" TMPPQKEY="" LOGTMP=""
+TMPKEY="" TMPPQKEY="" TMPMCKEY="" LOGTMP=""
 cleanup(){
   [ -n "$TMPKEY" ] && rm -f -- "$TMPKEY"
   [ -n "$TMPPQKEY" ] && rm -f -- "$TMPPQKEY"
+  [ -n "$TMPMCKEY" ] && rm -f -- "$TMPMCKEY"
   [ -n "$LOGTMP" ] && rm -f -- "$LOGTMP"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM   # EXIT trap does not fire on untrapped signals -- a ^C'd manual run must still purge the fetched key
 
 critical=""; warning=""
-KEYFILE=""; PQKEYFILE=""
+KEYFILE=""; PQKEYFILE=""; MCKEYFILE=""
 if [ -n "${TIMECRATE_ESCROW_KEY_CMD:-}" ]; then
   TMPKEY="$(mktemp)"; chmod 600 "$TMPKEY"        # 0600: this is the disaster-recovery master key
   "$TIMECRATE_ESCROW_KEY_CMD" > "$TMPKEY" 2>/dev/null || true
   if grep -q 'BEGIN PGP PRIVATE KEY BLOCK' "$TMPKEY" 2>/dev/null; then
     KEYFILE="$TMPKEY"
-    echo "[drill] using the OFF-box escrow key (TIMECRATE_ESCROW_KEY_CMD)"
+    echo "[drill] using the OFF-box legacy GPG escrow key (TIMECRATE_ESCROW_KEY_CMD)"
   else
     echo "[drill] TIMECRATE_ESCROW_KEY_CMD returned no secret key — falling back to the on-box escrow file"
     warning="the off-box escrow key could not be fetched (TIMECRATE_ESCROW_KEY_CMD), so this drill used the on-box copy"
@@ -87,10 +89,22 @@ if [ -n "${TIMECRATE_PQ_ESCROW_KEY_CMD:-}" ]; then
     warning="${warning:+$warning; }the off-box PQ escrow key could not be fetched (TIMECRATE_PQ_ESCROW_KEY_CMD)"
   fi
 fi
+if [ -n "${TIMECRATE_MCELIECE_ESCROW_KEY_CMD:-}" ]; then
+  TMPMCKEY="$(mktemp)"; chmod 600 "$TMPMCKEY"
+  "$TIMECRATE_MCELIECE_ESCROW_KEY_CMD" > "$TMPMCKEY" 2>/dev/null || true
+  if grep -q 'BEGIN TIMECRATE ' "$TMPMCKEY" 2>/dev/null; then
+    MCKEYFILE="$TMPMCKEY"
+    echo "[drill] using the OFF-box Classic McEliece escrow key (TIMECRATE_MCELIECE_ESCROW_KEY_CMD)"
+  else
+    echo "[drill] TIMECRATE_MCELIECE_ESCROW_KEY_CMD returned no Classic McEliece secret key — falling back to on-box copy"
+    warning="${warning:+$warning; }the off-box Classic McEliece escrow key could not be fetched (TIMECRATE_MCELIECE_ESCROW_KEY_CMD)"
+  fi
+fi
 
 LOGTMP="$(mktemp)"
 DRILL_ARGS=()
 [ -n "$PQKEYFILE" ] && DRILL_ARGS+=(--pq-key "$PQKEYFILE")
+[ -n "$MCKEYFILE" ] && DRILL_ARGS+=(--mceliece-key "$MCKEYFILE")
 [ -n "$KEYFILE" ] && DRILL_ARGS+=("$KEYFILE")
 "$TC" recovery-drill "${DRILL_ARGS[@]}" 2>&1 | tee "$LOGTMP"
 RC="${PIPESTATUS[0]}"
@@ -102,36 +116,31 @@ fi
 grep -q 'DRILL STALE' "$LOGTMP" \
   && critical="${critical:+$critical; }the newest cloud kit is STALE (daily backups may have stopped)"
 
-# Off-box escrow survival: a wipe destroys the on-box key; verify a wipe-surviving copy still
-# matches. Skipped on a hardened box (no on-box file left to compare against — the drill above
-# already proved the off-box copy instead).
-if asuser test -f "$SEC" && [ -n "${TIMECRATE_ESCROW_SSH:-}" ]; then
-  ESC_PATH="${TIMECRATE_ESCROW_SSH_PATH:-.timecrate/timecrate-secret.asc}"
-  ESC_Q="$(ssh_sq "$ESC_PATH")"
-  src="$(asuser sha256sum "$SEC" 2>/dev/null | cut -d' ' -f1 || true)"
+# Off-box escrow survival: a wipe destroys on-box keys; verify wipe-surviving copies still match.
+# Checks PQ, Classic McEliece, and (when present) legacy GPG copies independently.
+if [ -n "${TIMECRATE_ESCROW_SSH:-}" ]; then
   idargs=(); [ -n "${TIMECRATE_ESCROW_SSH_KEY:-}" ] && idargs=(-i "$TIMECRATE_ESCROW_SSH_KEY")
-  off="$(timeout 15 asuser ssh "${idargs[@]}" -o BatchMode=yes -o ConnectTimeout=8 \
-          "$TIMECRATE_ESCROW_SSH" \
-          "if [ -f $ESC_Q ]; then sha256sum $ESC_Q | cut -d' ' -f1; else echo MISSING; fi" \
-          2>/dev/null || true)"
-  if [ -z "$src" ]; then
-    warning="${warning:+$warning; }could not hash local escrow file $SEC to compare with $TIMECRATE_ESCROW_SSH"
-  elif [ -z "$off" ]; then
-    warning="${warning:+$warning; }$TIMECRATE_ESCROW_SSH unreachable — could not verify the off-box escrow copy this run"
-  elif [ "$off" = "MISSING" ] || [ "$off" != "$src" ]; then
-    critical="${critical:+$critical; }the off-box escrow copy on $TIMECRATE_ESCROW_SSH is missing or no longer matches — wiped-OS recovery is at risk"
-  fi
-  if asuser test -f "$PQ_SEC" && [ -n "${TIMECRATE_ESCROW_SSH_PQ_PATH:-}" ]; then
-    PQ_Q="$(ssh_sq "$TIMECRATE_ESCROW_SSH_PQ_PATH")"
-    psrc="$(asuser sha256sum "$PQ_SEC" 2>/dev/null | cut -d' ' -f1 || true)"
-    poff="$(timeout 15 asuser ssh "${idargs[@]}" -o BatchMode=yes -o ConnectTimeout=8 \
+  _ssh_check_escrow(){
+    local label="$1" local_path="$2" remote_path="$3"
+    asuser test -f "$local_path" && [ -n "$remote_path" ] || return 0
+    local rq src off
+    rq="$(ssh_sq "$remote_path")"
+    src="$(asuser sha256sum "$local_path" 2>/dev/null | cut -d' ' -f1 || true)"
+    off="$(timeout 15 asuser ssh "${idargs[@]}" -o BatchMode=yes -o ConnectTimeout=8 \
             "$TIMECRATE_ESCROW_SSH" \
-            "if [ -f $PQ_Q ]; then sha256sum $PQ_Q | cut -d' ' -f1; else echo MISSING; fi" \
+            "if [ -f $rq ]; then sha256sum $rq | cut -d' ' -f1; else echo MISSING; fi" \
             2>/dev/null || true)"
-    if [ -n "$psrc" ] && [ -n "$poff" ] && { [ "$poff" = "MISSING" ] || [ "$poff" != "$psrc" ]; }; then
-      critical="${critical:+$critical; }the off-box PQ escrow copy on $TIMECRATE_ESCROW_SSH is missing or no longer matches"
+    if [ -z "$src" ]; then
+      warning="${warning:+$warning; }could not hash local $label escrow file $local_path to compare with $TIMECRATE_ESCROW_SSH"
+    elif [ -z "$off" ]; then
+      warning="${warning:+$warning; }$TIMECRATE_ESCROW_SSH unreachable — could not verify the off-box $label escrow copy this run"
+    elif [ "$off" = "MISSING" ] || [ "$off" != "$src" ]; then
+      critical="${critical:+$critical; }the off-box $label escrow copy on $TIMECRATE_ESCROW_SSH is missing or no longer matches — wiped-OS recovery is at risk"
     fi
-  fi
+  }
+  _ssh_check_escrow "PQ" "$PQ_SEC" "${TIMECRATE_ESCROW_SSH_PQ_PATH:-.timecrate/pq-secret.pem}"
+  _ssh_check_escrow "Classic McEliece" "$MC_SEC" "${TIMECRATE_ESCROW_SSH_MCELIECE_PATH:-.timecrate/mceliece-secret.pem}"
+  _ssh_check_escrow "legacy GPG" "$SEC" "${TIMECRATE_ESCROW_SSH_PATH:-.timecrate/timecrate-secret.asc}"
 fi
 
 [ -z "$critical" ] && [ -z "$warning" ] && exit 0

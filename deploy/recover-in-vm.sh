@@ -13,7 +13,8 @@ ok(){ echo "  [PASS] $*"; PASS=$((PASS+1)); }
 no(){ echo "  [FAIL] $*"; FAIL=$((FAIL+1)); }
 result(){ echo "==== IN-VM RESULT: $PASS PASS / $FAIL FAIL ===="; [ "$FAIL" -eq 0 ]; exit; }
 IN=/home/ubuntu/timecrate-in
-KIT=$IN/kit.tar.zst.gpg; KEY=$IN/escrow-key.asc
+if [ -f "$IN/kit.tar.zst.pq" ]; then KIT=$IN/kit.tar.zst.pq; else KIT=$IN/kit.tar.zst.gpg; fi
+KEY=$IN/escrow-key.asc
 MARK=/etc/timecrate-capstone-marker
 RESTORED=/etc/timecrate-capstone-restored
 
@@ -46,78 +47,118 @@ if [ "${1:-}" = --after-reboot ]; then
   [ "$FAIL" -eq 0 ]; exit
 fi
 
-echo "S1: install recovery tools (gpg, zstd, openssl, python3, dconf) on the real OS"
-if ! { command -v gpg && command -v zstd && command -v openssl && command -v python3 && command -v dconf; } >/dev/null 2>&1; then
-  apt-get update -qq >/dev/null 2>&1
-  apt-get install -y -qq gpg gpg-agent openssl python3 zstd dconf-cli dbus >/dev/null 2>&1
+pq_hdr="$(head -c 13 "$KIT" 2>/dev/null || true)"
+needs_mceliece=0
+if [ "$pq_hdr" = TIMECRATE-PQ3 ] || [ "$pq_hdr" = TIMECRATE-PQ2 ]; then
+  head -n1 "$KIT" 2>/dev/null | grep -q 'Classic-McEliece' && needs_mceliece=1
 fi
-{ command -v gpg && command -v zstd; } >/dev/null && ok "gpg + zstd installed" || no "tools not installable"
 
-echo "S2: import ONLY the escrowed key"
-gpg --batch --import "$KEY" >/dev/null 2>&1; gpgconf --kill gpg-agent >/dev/null 2>&1
-gpg --list-secret-keys --with-colons 2>/dev/null | grep -q '^sec' && ok "secret key imported" || no "key import failed"
+echo "S1: install recovery tools on the real OS"
+if [ "$pq_hdr" = TIMECRATE-PQ3 ]; then
+  if ! { command -v zstd && command -v openssl && command -v python3 && command -v dconf; } >/dev/null 2>&1; then
+    apt-get update -qq >/dev/null 2>&1
+    apt-get install -y -qq openssl python3 zstd dconf-cli dbus >/dev/null 2>&1
+  fi
+  if [ "$needs_mceliece" = 1 ] && ! python3 -c 'import mceliece' >/dev/null 2>&1 && ! command -v mceliece6960119-dec >/dev/null 2>&1; then
+    apt-get update -qq >/dev/null 2>&1
+    apt-get install -y -qq mceliece python3-mceliece >/dev/null 2>&1 || true
+  fi
+  { command -v openssl && command -v python3 && command -v zstd; } >/dev/null && ok "openssl + python3 + zstd installed (Full PQE, no GPG needed)" || no "tools not installable"
+else
+  if ! { command -v gpg && command -v zstd && command -v openssl && command -v python3 && command -v dconf; } >/dev/null 2>&1; then
+    apt-get update -qq >/dev/null 2>&1
+    apt-get install -y -qq gpg gpg-agent openssl python3 zstd dconf-cli dbus >/dev/null 2>&1
+  fi
+  if [ "$needs_mceliece" = 1 ] && ! python3 -c 'import mceliece' >/dev/null 2>&1 && ! command -v mceliece6960119-dec >/dev/null 2>&1; then
+    apt-get update -qq >/dev/null 2>&1
+    apt-get install -y -qq mceliece python3-mceliece >/dev/null 2>&1 || true
+  fi
+  { command -v gpg && command -v zstd; } >/dev/null && ok "gpg + zstd installed" || no "tools not installable"
+fi
+
+echo "S2: verify escrowed recovery key(s)"
+if [ "$pq_hdr" = TIMECRATE-PQ3 ]; then
+  [ -s "$IN/pq-secret.pem" ] && [ -s "$IN/pq-sign-public.pem" ] \
+    && ok "PQ secret key + SLH-DSA signing public key staged" \
+    || no "PQ escrow material missing (need pq-secret.pem + pq-sign-public.pem)"
+else
+  gpg --batch --import "$KEY" >/dev/null 2>&1; gpgconf --kill gpg-agent >/dev/null 2>&1
+  gpg --list-secret-keys --with-colons 2>/dev/null | grep -q '^sec' && ok "secret key imported" || no "key import failed"
+fi
 
 echo "S3: checksum"
 exp=$(awk '{print $1}' "$IN/kit.sha256" 2>/dev/null); act=$(sha256sum "$KIT" | awk '{print $1}')
 [ -n "$exp" ] && [ "$exp" = "$act" ] && ok "sha256 matches" || no "sha256 mismatch"
 
-echo "S4: break-glass decrypt -> VERIFY SIGNATURE -> decompress -> extract"
+echo "S4: break-glass verify signature -> decrypt -> decompress -> extract"
 # The plaintext goes beside the kit, on the VM's disk, and never to /tmp: Ubuntu 26.04 mounts /tmp
-# as a tmpfs of half the RAM, under 1 GiB on this VM, and a kit is bigger than that. A decrypt that
-# runs out of space ends with no signature record at all, and the version before this read that as
-# "the kit predates signing", passed, and went on to extract a truncated archive.
+# as a tmpfs of half the RAM, under 1 GiB on this VM, and a kit is bigger than that.
 DEC=$IN/kit.tar.zst; ST=$IN/gpg-status
-mkdir -p /restore
-want=$(gpg --batch --show-keys --with-colons "$IN/signing-pub.asc" 2>/dev/null | awk -F: '/^fpr/{print $10; exit}')
-gpg --batch --import "$IN/signing-pub.asc" >/dev/null 2>&1
-# PQ unwrap (PQ2 or legacy PQ1) before the inner GPG signature gate.
-pq_hdr="$(head -c 13 "$KIT" 2>/dev/null || true)"
-if [ "$pq_hdr" = TIMECRATE-PQ2 ]; then
+if [ "$pq_hdr" = TIMECRATE-PQ3 ]; then
   pqh=""
   for c in "$IN/pq-envelope.py" /usr/libexec/timecrate/pq-envelope.py "$(dirname "$(readlink -f "$0")")/pq-envelope.py"; do
     [ -r "$c" ] && { pqh="$c"; break; }
   done
-  pqargs=(unwrap --input "$KIT" --output "$IN/inner.gpg")
+  pqargs=(unwrap --require-sig --input "$KIT" --output "$DEC")
   [ -s "$IN/pq-secret.pem" ] && pqargs+=(--ml-kem-secret "$IN/pq-secret.pem")
   [ -s "$IN/mceliece-secret.pem" ] && pqargs+=(--mceliece-secret "$IN/mceliece-secret.pem")
   [ -s "$IN/pq-sign-public.pem" ] && pqargs+=(--sig-public "$IN/pq-sign-public.pem")
   if [ -z "$pqh" ] || ! python3 "$pqh" "${pqargs[@]}" 2>"$IN/pq.err"; then
-    rm -f "$IN/inner.gpg"
-    no "PQ envelope recovery failed; nothing extracted"; result
+    rm -f "$DEC"
+    no "PQ3 envelope recovery failed; nothing extracted ($(tail -1 "$IN/pq.err" 2>/dev/null || true))"; result
   fi
-  mv "$IN/inner.gpg" "$KIT"
-elif [ "$pq_hdr" = TIMECRATE-PQ1 ]; then
-  if ! (
-    set -euo pipefail
-    umask 077
-    head -n1 "$KIT" | cut -d' ' -f4 | base64 -d > "$IN/kem.ct"
-    openssl pkeyutl -decap -inkey "$IN/pq-secret.pem" -in "$IN/kem.ct" -secret "$IN/kem.ss"
-    od -An -tx1 -v "$IN/kem.ss" | tr -d ' \n' > "$IN/kem.pass"
-    tail -n +2 "$KIT" | gpg --batch --yes --pinentry-mode loopback --passphrase-file "$IN/kem.pass" -o "$IN/inner.gpg" -d
-  ) 2>"$IN/pq.err"; then
-    rm -f "$IN/kem.ct" "$IN/kem.ss" "$IN/kem.pass" "$IN/inner.gpg"
-    no "PQ envelope recovery failed; nothing extracted"; result
-  fi
-  mv "$IN/inner.gpg" "$KIT"
-  rm -f "$IN/kem.ct" "$IN/kem.ss" "$IN/kem.pass"
-fi
-grc=0; gpg --batch --no-tty --yes --status-file "$ST" -o "$DEC" -d "$KIT" 2>"$IN/gpg.err" || grc=$?
-got=$(awk '/^\[GNUPG:\] VALIDSIG /{print $3; exit}' "$ST" 2>/dev/null)
-# As the engine decides it: a clean exit, a completed decryption, and a valid signature by the
-# staged signing key. Anything else, no signature record at all included, fails, and nothing is
-# extracted. Every kit since v1.3.0 is signed.
-if [ "$grc" = 0 ] && grep -q '^\[GNUPG:\] DECRYPTION_OKAY' "$ST" && [ -n "$want" ] && [ "$got" = "$want" ]; then
-  ok "kit decrypted, signed by $got (authenticated before extract)"
-  rm -f "$KIT"   # checked and decrypted: its space goes to the extract and the packages
+  pq_sfpr="$(openssl pkey -pubin -in "$IN/pq-sign-public.pem" -outform DER 2>/dev/null | sha256sum | awk '{print $1}')"
+  ok "kit authenticated (SLH-DSA ${pq_sfpr:0:16}...) and decrypted (TIMECRATE-PQ3, zero GPG)"
+  rm -f "$KIT"
 else
-  no "kit NOT authenticated, nothing extracted (gpg=$grc, signer ${got:-none}, expected ${want:-none, no signing-pub.asc}): $(grep '^gpg: ' "$IN/gpg.err" 2>/dev/null | tail -1) [$(df -h "$IN" | awk 'NR==2{print $4}') free on $IN]"
-  rm -f "$DEC"; result
+  want=$(gpg --batch --show-keys --with-colons "$IN/signing-pub.asc" 2>/dev/null | awk -F: '/^fpr/{print $10; exit}')
+  gpg --batch --import "$IN/signing-pub.asc" >/dev/null 2>&1
+  # Legacy PQ unwrap (PQ2 or PQ1) before the inner GPG signature gate.
+  if [ "$pq_hdr" = TIMECRATE-PQ2 ]; then
+    pqh=""
+    for c in "$IN/pq-envelope.py" /usr/libexec/timecrate/pq-envelope.py "$(dirname "$(readlink -f "$0")")/pq-envelope.py"; do
+      [ -r "$c" ] && { pqh="$c"; break; }
+    done
+    pqargs=(unwrap --input "$KIT" --output "$IN/inner.gpg")
+    [ -s "$IN/pq-secret.pem" ] && pqargs+=(--ml-kem-secret "$IN/pq-secret.pem")
+    [ -s "$IN/mceliece-secret.pem" ] && pqargs+=(--mceliece-secret "$IN/mceliece-secret.pem")
+    [ -s "$IN/pq-sign-public.pem" ] && pqargs+=(--sig-public "$IN/pq-sign-public.pem")
+    if [ -z "$pqh" ] || ! python3 "$pqh" "${pqargs[@]}" 2>"$IN/pq.err"; then
+      rm -f "$IN/inner.gpg"
+      no "PQ envelope recovery failed; nothing extracted"; result
+    fi
+    mv "$IN/inner.gpg" "$KIT"
+  elif [ "$pq_hdr" = TIMECRATE-PQ1 ]; then
+    if ! (
+      set -euo pipefail
+      umask 077
+      head -n1 "$KIT" | cut -d' ' -f4 | base64 -d > "$IN/kem.ct"
+      openssl pkeyutl -decap -inkey "$IN/pq-secret.pem" -in "$IN/kem.ct" -secret "$IN/kem.ss"
+      od -An -tx1 -v "$IN/kem.ss" | tr -d ' \n' > "$IN/kem.pass"
+      tail -n +2 "$KIT" | gpg --batch --yes --pinentry-mode loopback --passphrase-file "$IN/kem.pass" -o "$IN/inner.gpg" -d
+    ) 2>"$IN/pq.err"; then
+      rm -f "$IN/kem.ct" "$IN/kem.ss" "$IN/kem.pass" "$IN/inner.gpg"
+      no "PQ envelope recovery failed; nothing extracted"; result
+    fi
+    mv "$IN/inner.gpg" "$KIT"
+    rm -f "$IN/kem.ct" "$IN/kem.ss" "$IN/kem.pass"
+  fi
+  grc=0; gpg --batch --no-tty --yes --status-file "$ST" -o "$DEC" -d "$KIT" 2>"$IN/gpg.err" || grc=$?
+  got=$(awk '/^\[GNUPG:\] VALIDSIG /{print $3; exit}' "$ST" 2>/dev/null)
+  if [ "$grc" = 0 ] && grep -q '^\[GNUPG:\] DECRYPTION_OKAY' "$ST" && [ -n "$want" ] && [ "$got" = "$want" ]; then
+    ok "kit decrypted, signed by $got (authenticated before extract)"
+    rm -f "$KIT"
+  else
+    no "kit NOT authenticated, nothing extracted (gpg=$grc, signer ${got:-none}, expected ${want:-none, no signing-pub.asc}): $(grep '^gpg: ' "$IN/gpg.err" 2>/dev/null | tail -1) [$(df -h "$IN" | awk 'NR==2{print $4}') free on $IN]"
+    rm -f "$DEC"; result
+  fi
 fi
 ZLONG=27
 if [ -s "$IN/kit.meta.json" ]; then
   zl="$(python3 -c 'import json,sys; v=json.load(open(sys.argv[1])).get("zstd_long",27); print(v if isinstance(v,int) and 10<=v<=31 else 27)' "$IN/kit.meta.json" 2>/dev/null || echo 27)"
   [ -n "$zl" ] && ZLONG="$zl"
 fi
+mkdir -p /restore
 zstd -dc "--long=$ZLONG" < "$DEC" 2>"$IN/zstd.err" | tar --numeric-owner -xpf - -C /restore 2>"$IN/tar.err"
 x=("${PIPESTATUS[@]}")
 rm -f "$DEC"
