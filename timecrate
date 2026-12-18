@@ -2,16 +2,18 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright 2026 Spencer Norton
 #
-# timecrate — lean, encrypted, hardware-accelerated disaster-recovery backup.
+# timecrate — lean, post-quantum encrypted, hardware-accelerated disaster-recovery backup.
 #
 # Ships only the irreplaceable, uncovered, non-reproducible slice of the box (a few hundred MB)
 # to a cloud remote (rclone: Dropbox, B2, S3, 70+ backends), heavily compressed (zstd -T0 --long,
-# all cores) and encrypted (GPG public-key; AES-256 session cipher, hardware-accelerated wherever
-# AES-NI exists). Restore reinstalls the OS, replays a package manifest, then extracts the kit.
-# Break-glass needs only gpg + zstd + tar (see docs/BREAK-GLASS.md).
+# all cores) and encrypted with full post-quantum cryptography (TIMECRATE-PQ3: ML-KEM-1024 +
+# optional Classic McEliece 6960119 + HKDF-SHA512 + streaming AES-256-GCM AEAD + mandatory
+# SLH-DSA-SHA2-256f hash-based signatures). Legacy classic, PQ1 and PQ2-hybrid kits remain 100%
+# readable automatically. Restore reinstalls the OS, replays a package manifest, then extracts the
+# kit. Break-glass needs only pq-envelope.py (python3 + openssl) + zstd + tar (see docs/BREAK-GLASS.md).
 set -euo pipefail
 
-VERSION="3.4.0"
+VERSION="3.5.0"
 SELF="$(basename "$0")"
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 
@@ -246,16 +248,21 @@ ZSTD_LEVEL="${TIMECRATE_ZSTD_LEVEL:-19}"
 ZSTD_LONG="${TIMECRATE_ZSTD_LONG:-27}"
 CIPHER="AES256"
 # Kit encryption posture:
-#   classic         = GPG-only (RSA-4096 + AES-256, break-glass with gpg+zstd+tar alone).
-#   hybrid          = TIMECRATE-PQ2: signed GPG kit wrapped in a streaming post-quantum envelope
-#                     (ML-KEM-1024 + HKDF-SHA512 + chunked AES-256-GCM AEAD + SLH-DSA-SHA2-256f
-#                     hash-based PQ signature when initialized).
-#   hybrid-mceliece = TIMECRATE-PQ2 combining BOTH ML-KEM-1024 and non-lattice Classic McEliece
-#                     6960119 KEMs via HKDF-SHA512 + AES-256-GCM AEAD + SLH-DSA-SHA2-256f.
-#   hybrid-pq1      = legacy TIMECRATE-PQ1 envelope (ML-KEM-1024 + symmetric GPG AES-256).
-# Existing classic, PQ1 and PQ2 kits are auto-detected and readable in every posture.
-CRYPTO="${TIMECRATE_CRYPTO:-classic}"
-case "$CRYPTO" in hybrid|hybrid-mceliece|hybrid-pq1) ;; *) CRYPTO="classic";; esac
+#   pq              = (DEFAULT) Full PQE (TIMECRATE-PQ3, zero GPG / zero RSA): tar | zstd wrapped
+#                     directly in ML-KEM-1024 (FIPS 203) + HKDF-SHA512 + chunked AES-256-GCM AEAD +
+#                     mandatory SLH-DSA-SHA2-256f (FIPS 205) hash-based signature (.tar.zst.pq).
+#   pq-mceliece     = Full PQE Dual-KEM (TIMECRATE-PQ3, zero GPG / zero RSA): combines lattice
+#                     ML-KEM-1024 and code-based Classic McEliece 6960119 via framed HKDF-SHA512 +
+#                     chunked AES-256-GCM AEAD + mandatory SLH-DSA-SHA2-256f (.tar.zst.pq).
+#   hybrid          = [LEGACY] TIMECRATE-PQ2 wrapping an inner RSA-4096 GPG kit (.tar.zst.gpg).
+#   hybrid-mceliece = [LEGACY] TIMECRATE-PQ2 dual-KEM wrapping an inner RSA-4096 GPG kit (.tar.zst.gpg).
+#   hybrid-pq1      = [LEGACY] TIMECRATE-PQ1 wrapping an inner RSA-4096 GPG kit (.tar.zst.gpg).
+#   classic         = [LEGACY] GPG-only RSA-4096 + AES-256 (.tar.zst.gpg).
+# Existing PQ3, PQ2-hybrid, PQ1 and classic kits are auto-detected and readable in every posture.
+CRYPTO="${TIMECRATE_CRYPTO:-pq}"
+case "$CRYPTO" in pq|pq-mceliece|hybrid|hybrid-mceliece|hybrid-pq1|classic) ;; *) CRYPTO="pq";; esac
+crypto_is_pure_pq(){ case "$CRYPTO" in pq|pq-mceliece) return 0;; *) return 1;; esac; }
+crypto_needs_gpg(){ ! crypto_is_pure_pq; }
 PQ_SECRET="${TIMECRATE_PQ_SECRET:-$CONF_DIR/pq-secret.pem}"                 # ML-KEM-1024 secret (0600)
 PQ_PUBLIC="${TIMECRATE_PQ_PUBLIC:-$CONF_DIR/pq-public.pem}"                 # ML-KEM-1024 public (0644)
 PQ_SIGN_SECRET="${TIMECRATE_PQ_SIGN_SECRET:-$CONF_DIR/pq-sign-secret.pem}"  # SLH-DSA-SHA2-256f secret (0600, survives harden)
@@ -266,6 +273,7 @@ MCELIECE_ALG="${TIMECRATE_MCELIECE_ALG:-Classic-McEliece-6960119}"
 PQ_SIGN_ALG="${TIMECRATE_PQ_SIGN_ALG:-SLH-DSA-SHA2-256f}"
 PQ_HEADER="TIMECRATE-PQ1"
 PQ2_HEADER="TIMECRATE-PQ2"
+PQ3_HEADER="TIMECRATE-PQ3"
 PQ_HELPER="${TIMECRATE_PQ_HELPER:-}"
 if [ -z "$PQ_HELPER" ]; then
   for _tc_d in "$HERE/deploy" /usr/libexec/timecrate; do
@@ -292,7 +300,9 @@ PREFIX="timecrate"
 # follows the prefix -- by file name the two series would sort apart, and retention would then
 # keep the old kits as "newest" and delete the new ones.
 LEGACY_PREFIX="timemachine"
-KIT_GLOB="{${PREFIX},${LEGACY_PREFIX}}-*.tar.zst.gpg"
+# Match both full-PQE (.tar.zst.pq) and legacy (.tar.zst.gpg) kits across both series as one
+# timestamp-ordered timeline.
+KIT_GLOB="{${PREFIX},${LEGACY_PREFIX}}-*.tar.zst.{pq,gpg}"
 MANIFESTS="TIMECRATE-MANIFESTS"
 LEGACY_MANIFESTS="TIMEMACHINE-MANIFESTS"
 # Repos whose LOCAL-ONLY commits would be lost (the kit archives working trees, not .git).
@@ -304,6 +314,7 @@ ESCROW_SSH="${TIMECRATE_ESCROW_SSH:-}"                # user@host holding a copy
 ESCROW_SSH_KEY="${TIMECRATE_ESCROW_SSH_KEY:-}"        # ssh identity file (empty = ssh defaults)
 ESCROW_SSH_PATH="${TIMECRATE_ESCROW_SSH_PATH:-.timecrate/timecrate-secret.asc}"
 ESCROW_SSH_PQ_PATH="${TIMECRATE_ESCROW_SSH_PQ_PATH:-.timecrate/pq-secret.pem}"
+ESCROW_SSH_MCELIECE_PATH="${TIMECRATE_ESCROW_SSH_MCELIECE_PATH:-.timecrate/mceliece-secret.pem}"
 # ...or a command that prints the escrowed secret key from wherever you keep it (a password
 # manager's CLI, a secret store). Runs as root with /etc/timecrate.env in its environment. The
 # monthly drill decrypts with what it prints, and harden checks it before shredding anything.
@@ -318,10 +329,17 @@ ALERT_CMD="${TIMECRATE_ALERT_CMD:-}"
 TIMESHIFT_GUARD="${TIMECRATE_TIMESHIFT_GUARD:-}"
 
 # ---- kit names ---------------------------------------------------------------------------------
-# A kit is <prefix>-<YYYY-MM-DD_HH-MM-SS>.tar.zst.gpg under either prefix. These helpers are the
-# only code that knows that shape: nothing else sorts or compares kit names as plain strings.
+# A kit is <prefix>-<YYYY-MM-DD_HH-MM-SS>.tar.zst.pq (full PQE) or .tar.zst.gpg (legacy) under
+# either prefix. These helpers are the only code that knows that shape: nothing else sorts or
+# compares kit names as plain strings.
+kit_strip_ext(){
+  local n="$1"
+  n="${n%.tar.zst.pq}"
+  n="${n%.tar.zst.gpg}"
+  printf '%s' "$n"
+}
 kit_ts(){      # <kit name or bare timestamp> -> the timestamp
-  local n="${1%.tar.zst.gpg}"
+  local n; n="$(kit_strip_ext "$1")"
   case "$n" in [0-9][0-9][0-9][0-9]-*) ;; *-*) n="${n#*-}";; esac
   printf '%s' "$n"
 }
@@ -629,6 +647,18 @@ read_signer_pin(){
   done < "$SIGNER_PIN"
   [ -n "$PIN_GPG" ] || [ -n "$PIN_PQ_SIGN" ]
 }
+signer_pin_scope_ok(){
+  local mode="${1:-}"
+  [ "$mode" = root ] || [ -z "$PIN_CONF" ] || [ "$PIN_CONF" = "$CONF_DIR" ]
+}
+signer_is_pinned(){
+  read_signer_pin && signer_pin_scope_ok || return 1
+  if crypto_is_pure_pq; then
+    [ -n "$PIN_PQ_SIGN" ]
+  else
+    [ -n "$PIN_GPG" ]
+  fi
+}
 write_signer_pin(){
   [ "$(id -u)" = 0 ] || return 0
   local gfpr pfpr tmp
@@ -704,12 +734,14 @@ kit_pq_format(){
   [ -f "$1" ] || { printf 'classic'; return 0; }
   local magic; magic="$(head -c 16 -- "$1" 2>/dev/null || true)"
   case "$magic" in
+    "${PQ3_HEADER} "*) printf 'pq3';;
     "${PQ2_HEADER} "*) printf 'pq2';;
     "${PQ_HEADER} "*)  printf 'pq1';;
     *)                 printf 'classic';;
   esac
 }
 kit_is_pq(){ [ "$(kit_pq_format "$1")" != classic ]; }
+kit_is_pure_pq(){ [ "$(kit_pq_format "$1")" = pq3 ]; }
 
 # Idempotent PQ keypair generation: ML-KEM-1024 + standalone SLH-DSA-SHA2-256f signing keypair
 # (and optionally Classic McEliece when --mceliece is passed). Returns non-zero (never dies) so
@@ -763,7 +795,7 @@ pq_init(){
   if pq_sig_supported; then
     pq_init_signing || true
   fi
-  if [ "$want_mc" = 1 ] || [ "$CRYPTO" = hybrid-mceliece ]; then
+  if [ "$want_mc" = 1 ] || [ "$CRYPTO" = pq-mceliece ] || [ "$CRYPTO" = hybrid-mceliece ]; then
     pq_init_mceliece || return 1
   fi
   return 0
@@ -847,42 +879,63 @@ pq1_unwrap(){
   [ "$rc1" = 0 ] && [ "$rc2" = 0 ] || die "PQ envelope decrypt FAILED for $kit (wrong PQ secret / corrupt kit)"
 }
 
-# Unwrap TIMECRATE-PQ2 kit $1 into $2 ("-" for stdout). Verifies SLH-DSA signature BEFORE decapsulating.
-pq2_unwrap(){
-  local kit="$1" out="$2" t info need_ml=0 need_mc=0 has_sig=0 exp_pq_sig=""
-  [ -n "$PQ_HELPER" ] && have python3 || die "TIMECRATE-PQ2 kit requires pq-envelope.py and python3"
-  info="$(python3 "$PQ_HELPER" info "$kit" 2>/dev/null)" || die "corrupt TIMECRATE-PQ2 header in $kit"
+# Unwrap TIMECRATE-PQ3 (full PQE, zero GPG) or legacy TIMECRATE-PQ2 (hybrid) kit $1 into $2 ("-" for stdout).
+# Verifies SLH-DSA signature BEFORE decapsulating or emitting any plaintext.
+# $3 = mode: "" (normal), "root" (--to-root: requires root-owned signer pin), "report" (break-glass: return 1 on sig error).
+PQ_VERIFIED_SIGNER=""
+pq_env_unwrap(){
+  local kit="$1" out="$2" mode="${3:-}" fmt t info need_ml=0 need_mc=0 has_sig=0 exp_pq_sig=""
+  PQ_VERIFIED_SIGNER=""
+  fmt="$(kit_pq_format "$kit")"
+  [ -n "$PQ_HELPER" ] && have python3 || die "TIMECRATE-${fmt^^} kit requires pq-envelope.py and python3"
+  info="$(python3 "$PQ_HELPER" info "$kit" 2>/dev/null)" || die "corrupt TIMECRATE-${fmt^^} header in $kit"
   printf '%s' "$info" | grep -q '"ML-KEM-' && need_ml=1
   printf '%s' "$info" | grep -q '"Classic-McEliece-' && need_mc=1
   printf '%s' "$info" | grep -q '"sig": *{' && has_sig=1
 
   t="$(mktemp -d)"; chmod 700 "$t"
   local -a uargs=(unwrap --input "$kit" --output "$out")
+  if [ "$fmt" = pq3 ]; then
+    uargs+=(--require-sig)
+    if [ "$has_sig" != 1 ]; then
+      rm -rf "$t"
+      [ "$mode" = report ] && return 1
+      die "PQ3 kit $kit has NO post-quantum signature — REFUSING to extract"
+    fi
+  fi
   if [ "$need_ml" = 1 ]; then
     if ! pq_stage_ml_secret "$t/ml.sec"; then
       rm -rf "$t"
-      die "kit is PQ-wrapped (TIMECRATE-PQ2 / ML-KEM) but no PQ secret key at $PQ_SECRET — restore it from your escrow sheet ('$SELF pq import pq-secret.pem'), then retry"
+      die "kit is PQ-wrapped (TIMECRATE-${fmt^^} / ML-KEM) but no PQ secret key at $PQ_SECRET — restore it from your recovery sheet ('$SELF pq import pq-secret.pem'), then retry"
     fi
     uargs+=(--ml-kem-secret "$t/ml.sec")
   fi
   if [ "$need_mc" = 1 ]; then
     if ! pq_stage_mc_secret "$t/mc.sec"; then
       rm -rf "$t"
-      die "kit is PQ-wrapped (TIMECRATE-PQ2 / Classic McEliece) but no Classic McEliece secret key at $MCELIECE_SECRET — restore it from your escrow sheet ('$SELF pq import mceliece-secret.pem'), then retry"
+      die "kit is PQ-wrapped (TIMECRATE-${fmt^^} / Classic McEliece) but no Classic McEliece secret key at $MCELIECE_SECRET — restore it from your recovery sheet ('$SELF pq import mceliece-secret.pem'), then retry"
     fi
     uargs+=(--mceliece-secret "$t/mc.sec")
   fi
-  if [ "$has_sig" = 1 ]; then
+  if [ "$has_sig" = 1 ] || [ "$fmt" = pq3 ]; then
     if [ -n "${TC_PQ_SIG_PUB_OVERRIDE:-}" ] && [ -s "$TC_PQ_SIG_PUB_OVERRIDE" ]; then
       ( umask 077; cat -- "$TC_PQ_SIG_PUB_OVERRIDE" > "$t/sig.pub" ) && chmod 644 "$t/sig.pub"
       uargs+=(--sig-public "$t/sig.pub")
     elif as_user test -s "$PQ_SIGN_PUBLIC" 2>/dev/null; then
       stage_user_file "$PQ_SIGN_PUBLIC" "$t/sig.pub" 644
       uargs+=(--sig-public "$t/sig.pub")
+    elif [ "$fmt" = pq3 ]; then
+      rm -rf "$t"
+      [ "$mode" = report ] && return 1
+      die "kit is signed with $PQ_SIGN_ALG but no PQ signing public key is installed at $PQ_SIGN_PUBLIC — import pq-sign-public.pem (it is on your recovery sheet), then retry"
     fi
     exp_pq_sig="${TIMECRATE_EXPECT_PQ_SIGNER:-}"
-    if [ -z "$exp_pq_sig" ] && read_signer_pin && [ -n "$PIN_PQ_SIGN" ]; then
+    if [ -z "$exp_pq_sig" ] && read_signer_pin && [ -n "$PIN_PQ_SIGN" ] && signer_pin_scope_ok "$mode"; then
       exp_pq_sig="$PIN_PQ_SIGN"
+    fi
+    if [ "$fmt" = pq3 ] && [ -z "$exp_pq_sig" ] && [ "$mode" = root ] && [ "$TC_DROP" = 1 ]; then
+      rm -rf "$t"
+      die "refusing --to-root without a root-owned PQ signer pin ($SIGNER_PIN) or TIMECRATE_EXPECT_PQ_SIGNER — $TC_USER owns $PQ_SIGN_PUBLIC and could swap it. Cross-check the $PQ_SIGN_ALG fingerprint against your recovery sheet, then run 'sudo $SELF config pin-signer' (or pass TIMECRATE_EXPECT_PQ_SIGNER=<fpr>)"
     fi
     [ -z "$exp_pq_sig" ] || uargs+=(--expect-sig-fpr "$exp_pq_sig")
   fi
@@ -894,16 +947,29 @@ pq2_unwrap(){
   else
     err="$(python3 "$PQ_HELPER" "${uargs[@]}" 2>&1 >/dev/null)" || urc=$?
   fi
+  local verified_fpr=""
+  if [ "$urc" = 0 ] && [ -s "$t/sig.pub" ]; then
+    verified_fpr="$(openssl pkey -pubin -in "$t/sig.pub" -outform DER 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  fi
   rm -rf "$t"
-  [ "$urc" = 0 ] || die "PQ envelope decrypt FAILED for $kit (${err:-wrong PQ secret / corrupt kit})"
+  if [ "$urc" != 0 ]; then
+    if [ "$mode" = report ] && printf '%s' "$err" | grep -qiE 'signature|signing|UNEXPECTED PQ key|mismatch|pkeyutl'; then
+      return 1
+    fi
+    die "PQ envelope decrypt FAILED for $kit (${err:-wrong PQ secret / corrupt kit})"
+  fi
+  PQ_VERIFIED_SIGNER="$verified_fpr"
 }
+pq3_unwrap(){ pq_env_unwrap "$@"; }
+pq2_unwrap(){ pq_env_unwrap "$@"; }
 
-# Unwrap any hybrid kit (PQ1 or PQ2) into file $2 (or "-" for stdout).
+# Unwrap any PQ kit (PQ3, PQ2 or PQ1) into file $2 (or "-" for stdout).
 pq_unwrap(){
-  local kit="$1" out="$2" fmt
+  local kit="$1" out="$2" mode="${3:-}" fmt
   fmt="$(kit_pq_format "$kit")"
   case "$fmt" in
-    pq2) pq2_unwrap "$kit" "$out";;
+    pq3) pq3_unwrap "$kit" "$out" "$mode";;
+    pq2) pq2_unwrap "$kit" "$out" "$mode";;
     pq1) pq1_unwrap "$kit" "$out";;
     *)   die "internal error: pq_unwrap called on non-PQ kit $kit";;
   esac
@@ -912,23 +978,26 @@ pq_wrap(){ pq1_wrap "$@"; }
 
 # Decrypt $1 into FILE $2 and enforce the signature policy BEFORE anything extracts.
 #
-# This is deliberately NOT a streaming pipe: gpg only reports the signature at end-of-stream,
-# so `gpg -d | tar -x` would have written attacker-controlled bytes to disk (as root, for
-# --to-root) before the verdict arrives. Materialize → assert VALIDSIG → only then extract.
-# Exit code alone is useless here: `gpg -d` on a valid-but-UNSIGNED message exits 0.
-# Keyring: prefer the Timecrate keyring (original box), else the default keyring
-# (recovery box after `gpg --import` of the escrowed keys).
+# Full-PQE (TIMECRATE-PQ3) kits verify SLH-DSA-SHA2-256f over the full header+ciphertext stream
+# BEFORE decapsulating or writing plaintext, and need NO GnuPG at all.
+# Legacy (PQ2-hybrid, PQ1, classic) kits materialize inner GPG -> assert VALIDSIG -> extract.
 decrypt_verified(){
-  # $3 = "report": decrypt and return 1 on an unverifiable signature instead of dying (break-glass only).
+  # $3 = "report": return 1 on an unverifiable signature instead of dying (break-glass only).
   # $3 = "root":   enforce root-owned signer pin when root is acting for a non-root account (--to-root).
-  local kit="$1" out="$2" mode="${3:-}" st fpr expected
-  # Hybrid kits unwrap to a sibling temp first; the GPG/signature logic below is unchanged.
-  # Placed beside $out (disk-backed at every call site) and removed once decryption lands.
+  local kit="$1" out="$2" mode="${3:-}" fmt st fpr expected
+  fmt="$(kit_pq_format "$kit")"
+  if [ "$fmt" = pq3 ]; then
+    pq3_unwrap "$kit" "$out" "$mode" || return $?
+    log "signature VERIFIED (PQ signing key ${PQ_VERIFIED_SIGNER:-pinned}, $PQ_SIGN_ALG)"
+    return 0
+  fi
+  require_gpg
+  # Legacy hybrid kits (PQ2 / PQ1) unwrap to a sibling temp first; the GPG/signature logic below runs on it.
   local pqtmp=""
-  if kit_is_pq "$kit"; then
+  if [ "$fmt" = pq2 ] || [ "$fmt" = pq1 ]; then
     pqtmp="$(mktemp "$(dirname "$out")/.pq-inner.XXXXXX")"
     chmod 600 "$pqtmp"
-    pq_unwrap "$kit" "$pqtmp"
+    pq_unwrap "$kit" "$pqtmp" "$mode"
     kit="$pqtmp"
   fi
   st="$(mktemp)"
@@ -986,13 +1055,14 @@ decrypt_verified(){
   fi
 }
 
+require_gpg(){ have gpg || die "legacy GPG mode or pre-3.5 kit requires gpg — install gnupg"; }
 require_tools(){
   # `cloud` means "this command is about to use the remote", so it is the natural place to insist
   # there is one. Commands that must still work WITHOUT a remote (status, config, connect) do not
-  # ask for cloud.
+  # ask for cloud. Full-PQE paths need openssl + python3 and do NOT require gpg.
   [ "${1:-}" = cloud ] && require_remote
   local miss=() t
-  for t in tar zstd gpg sha256sum flock getent python3; do have "$t" || miss+=("$t"); done
+  for t in tar zstd sha256sum flock getent python3 openssl; do have "$t" || miss+=("$t"); done
   [ "${1:-}" = cloud ] && { have rclone || miss+=(rclone); }
   [ ${#miss[@]} -eq 0 ] || die "missing required tools: ${miss[*]}"
 }
@@ -1175,7 +1245,7 @@ write_status(){
   # Do not clobber local_kits with 0 when an unprivileged command refreshes status.json while
   # staging is 0700 root:root.
   if [ -d "$STAGING_ROOT" ] && [ -r "$STAGING_ROOT" ] && [ -x "$STAGING_ROOT" ]; then
-    nloc="$(find "$STAGING_ROOT" -maxdepth 1 \( -name "${PREFIX}-*.tar.zst.gpg" -o -name "${LEGACY_PREFIX}-*.tar.zst.gpg" \) 2>/dev/null | wc -l | tr -d ' ' || true)"
+    nloc="$(find "$STAGING_ROOT" -maxdepth 1 \( -name "${PREFIX}-*.tar.zst.pq" -o -name "${PREFIX}-*.tar.zst.gpg" -o -name "${LEGACY_PREFIX}-*.tar.zst.gpg" \) 2>/dev/null | wc -l | tr -d ' ' || true)"
   else
     nloc="$(printf '%s' "$prev_status" | python3 -c 'import json,sys
 try: v=json.load(sys.stdin).get("local_kits", 0); print(v if isinstance(v, int) else 0)
@@ -1185,25 +1255,21 @@ except Exception: print(0)' 2>/dev/null || echo 0)"
   if anchor="$(anchor_for expected "$REMOTE")"; then read -r exp_latest exp_count _ <<< "$anchor" || true; exp_count="${exp_count%+}"; fi
   local cur_pq cur_mc cur_pqsig esc_ok=false esc_st=none spinned=false
   cur_pq="$(pq_fpr || true)"; cur_mc="$(mceliece_fpr || true)"; cur_pqsig="$(pq_sign_fpr || true)"
-  read_escrow
-  esc_st="$ESC_STATE"
-  if [ "$ESC_STATE" = confirmed ]; then
-    if [ -n "$fpr" ] && [ "$ESC_FPR" != "$fpr" ]; then
-      esc_st=stale
-    elif [ -n "$ESC_PQ_FPR" ] && [ -n "$cur_pq" ] && [ "$ESC_PQ_FPR" != "$cur_pq" ]; then
-      esc_st=stale
-    elif [ -n "$ESC_MC_FPR" ] && [ -n "$cur_mc" ] && [ "$ESC_MC_FPR" != "$cur_mc" ]; then
-      esc_st=stale
-    else
-      esc_ok=true
-    fi
-  fi
-  read_signer_pin && [ -n "$PIN_GPG" ] && spinned=true
+  escrow_eval_state "$fpr" "$cur_pq" "$cur_mc" "$cur_pqsig"
+  esc_st="$ESC_EVAL"; esc_ok="$ESC_OK"
+  signer_is_pinned && spinned=true
+  local st_cipher="AES-256-GCM (AES-NI)" st_keytype="ML-KEM-1024" st_keyfpr="$cur_pq"
+  case "$CRYPTO" in
+    pq)          st_cipher="AES-256-GCM (AES-NI)"; st_keytype="ML-KEM-1024"; st_keyfpr="$cur_pq" ;;
+    pq-mceliece) st_cipher="AES-256-GCM (AES-NI)"; st_keytype="ML-KEM-1024 + McEliece"; st_keyfpr="$cur_pq" ;;
+    *)           st_cipher="AES-256 (AES-NI)"; st_keytype="RSA-4096"; st_keyfpr="$fpr" ;;
+  esac
   # built by python3 (already required by `status`) — a path or remote containing a quote would
   # silently emit invalid JSON through printf, and the GUI would render "status unavailable"
   local json
   if ! json="$(TC_JSON_VERSION="$VERSION" TC_JSON_REMOTE="$REMOTE" TC_JSON_REMOTE2="$REMOTE2" \
-       TC_JSON_FPR="$fpr" TC_JSON_ESCROW="$esc_ok" TC_JSON_ESCST="$esc_st" \
+       TC_JSON_CIPHER="$st_cipher" TC_JSON_KEYTYPE="$st_keytype" \
+       TC_JSON_FPR="$st_keyfpr" TC_JSON_GPGFPR="$fpr" TC_JSON_ESCROW="$esc_ok" TC_JSON_ESCST="$esc_st" \
        TC_JSON_LAST="$last" TC_JSON_DRILL="$drill" TC_JSON_NLOC="${nloc:-0}" TC_JSON_STAGING="$STAGING_ROOT" \
        TC_JSON_LASTB="$lastb" TC_JSON_PREVB="$prevb" \
        TC_JSON_LFAIL="$last_fail" TC_JSON_LFAILAT="$last_fail_at" \
@@ -1223,8 +1289,10 @@ def num(v, d=0):
     except (TypeError, ValueError): return d
 print(json.dumps({
   "version": e("TC_JSON_VERSION",""), "remote": e("TC_JSON_REMOTE",""), "remote2": e("TC_JSON_REMOTE2",""),
-  "cipher": "AES-256 (AES-NI)", "keytype": "RSA-4096", "key_fpr": e("TC_JSON_FPR",""),
-  "crypto": e("TC_JSON_CRYPTO","classic"), "pq_fpr": e("TC_JSON_PQFPR",""),
+  "cipher": e("TC_JSON_CIPHER","AES-256-GCM (AES-NI)"),
+  "keytype": e("TC_JSON_KEYTYPE","ML-KEM-1024"),
+  "key_fpr": e("TC_JSON_FPR",""), "gpg_fpr": e("TC_JSON_GPGFPR",""),
+  "crypto": e("TC_JSON_CRYPTO","pq"), "pq_fpr": e("TC_JSON_PQFPR",""),
   "pq_sig_fpr": e("TC_JSON_PQSIGFPR",""), "mceliece_fpr": e("TC_JSON_MCFPR",""),
   "signer_pinned": e("TC_JSON_SPINNED") == "true",
   "escrow_confirmed": e("TC_JSON_ESCROW") == "true",
@@ -1256,12 +1324,19 @@ print(json.dumps({
 
 # ============================ subcommands ============================
 
+has_any_identity(){
+  [ -s "$PQ_PUBLIC" ] || [ -s "$PQ_SECRET" ] || [ -s "$RECIPIENTS_FILE" ]
+}
+
 cmd_init(){
-  local new_identity=0
+  local new_identity=0 want_mc=0 want_classic=0
   while [ $# -gt 0 ]; do case "$1" in
     --new-identity) new_identity=1;;
+    --mceliece)     want_mc=1;;
+    --classic)      want_classic=1;;
     --*) die "unknown init flag: $1";;
   esac; shift; done
+  if crypto_needs_gpg; then want_classic=1; fi
 
   # The one-way door. On a machine with no key, generating one is right for a NEW install and
   # catastrophic for a REINSTALL: every kit already on the remote is encrypted to the old key, and
@@ -1269,12 +1344,11 @@ cmd_init(){
   #
   # An unreachable remote is not an empty one (the v1.5.0 lesson). Refuse ONLY on a remote that
   # was listed successfully and came back non-empty; offline, headless and not-yet-configured all
-  # proceed, because a rescue box with no network still has to be able to set itself up. Kits of
-  # both series count: a remote holding only pre-3.0.0 kits is exactly as unreadable to a new key.
-  if [ ! -s "$RECIPIENTS_FILE" ] && ! keyring_readable; then
+  # proceed, because a rescue box with no network still has to be able to set itself up.
+  if ! has_any_identity && ! keyring_readable; then
     die "$(keyring_blocker) exists but is not readable by $(id -un) — this machine may already have a key that you simply cannot see (a release before 3.2.0 left the key store owned by root when a key command ran under sudo). Hand it back and look before generating anything:  sudo chown -hR $(id -un): $CONF_DIR  &&  $SELF keys"
   fi
-  if [ ! -s "$RECIPIENTS_FILE" ] && [ "$new_identity" != 1 ] && [ -n "$REMOTE" ] && have rclone; then
+  if ! has_any_identity && [ "$new_identity" != 1 ] && [ -n "$REMOTE" ] && have rclone; then
     local listing lrc=0
     listing="$(rc lsf "$REMOTE" --include "$KIT_GLOB" 2>/dev/null)" || lrc=$?
     if [ "$lrc" != 0 ]; then
@@ -1284,26 +1358,42 @@ cmd_init(){
       if [ "${n:-0}" -gt 0 ]; then
         die "$REMOTE already holds $n backup(s), but this machine has no key.
   Generating one now would leave every one of them unreadable, permanently.
-  Recovering this machine?   $SELF import-key <escrowed secret key>
+  Recovering this machine?   $SELF pq import pq-secret.pem  (or $SELF import-key <escrowed secret key>)
   Really starting over?      $SELF init --new-identity   (abandons those $n backups)"
       fi
     fi
   fi
 
   # No staging here: init runs as the user, staging is root-owned, and a fresh install does not
-  # have it yet -- the first root backup creates it. Asking for it here made init die on every
-  # new machine where no root command had run first.
-  umask 077; mkdir -p "$CONF_DIR" "$GNUPGHOME_TC" "$STATE_DIR"
-  chmod 700 "$GNUPGHOME_TC"
-  local host; host="$(hostname -s 2>/dev/null || true)"; host="${host:-localhost}"
-  if [ -f "$RECIPIENTS_FILE" ] && [ -s "$RECIPIENTS_FILE" ]; then
-    log "recipients already configured ($RECIPIENTS_FILE):"; cat "$RECIPIENTS_FILE"
-  else
-    log "generating Timecrate keypair (RSA-4096, NO passphrase so the escrowed key decrypts on ANY"
-    log "  machine with a plain 'gpg -d'; AES-256 session cipher = AES-NI). One-time, ~5-15s…"
-    # RSA, not ECC: exported ed25519/cv25519 secret keys fail to decrypt after re-import in this
-    # GnuPG (verified) — catastrophic for a wiped-OS recovery tool. RSA export/import is rock-solid.
-    gpg_tc --gen-key <<KEYSPEC
+  # have it yet -- the first root backup creates it.
+  umask 077; mkdir -p "$CONF_DIR" "$STATE_DIR"
+
+  # Full PQE keypairs (ML-KEM-1024 + standalone SLH-DSA-SHA2-256f signing + optional Classic McEliece).
+  # Skipped only when TIMECRATE_CRYPTO=classic explicitly requests legacy GPG-only mode.
+  if [ "$CRYPTO" != classic ]; then
+    local -a pq_args=()
+    [ "$want_mc" = 1 ] && pq_args+=(--mceliece)
+    if ! pq_init "${pq_args[@]}"; then
+      if [ "$want_classic" != 1 ]; then
+        die "full post-quantum init requires OpenSSL 3.5+ with ML-KEM-1024 and $PQ_SIGN_ALG (or pass --classic for legacy RSA-4096)"
+      fi
+      warn "PQ key not created — legacy GPG keys only until '$SELF pq init' succeeds"
+    elif [ "$want_classic" != 1 ] && [ ! -s "$PQ_SIGN_SECRET" ]; then
+      die "full post-quantum init requires $PQ_SIGN_ALG signing support in OpenSSL 3.5+ (or pass --classic for legacy RSA-4096)"
+    fi
+  fi
+
+  # Legacy RSA-4096 GPG keypairs are ONLY created when explicitly requested (--classic) or when
+  # TIMECRATE_CRYPTO selects a legacy classical/hybrid posture.
+  if [ "$want_classic" = 1 ]; then
+    require_gpg
+    mkdir -p "$GNUPGHOME_TC"; chmod 700 "$GNUPGHOME_TC"
+    local host; host="$(hostname -s 2>/dev/null || true)"; host="${host:-localhost}"
+    if [ -f "$RECIPIENTS_FILE" ] && [ -s "$RECIPIENTS_FILE" ]; then
+      log "legacy GPG recipients already configured ($RECIPIENTS_FILE):"; cat "$RECIPIENTS_FILE"
+    else
+      log "generating legacy Timecrate GPG keypair (RSA-4096, NO passphrase). One-time, ~5-15s…"
+      gpg_tc --gen-key <<KEYSPEC
 %no-protection
 Key-Type: RSA
 Key-Length: 4096
@@ -1316,22 +1406,20 @@ Name-Email: timecrate@$host
 Expire-Date: 0
 %commit
 KEYSPEC
-    local fpr; fpr="$(gpg_tc --list-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')"
-    printf '%s\n' "$fpr" > "$RECIPIENTS_FILE"
-    gpg_tc --armor --export "$fpr"             > "$CONF_DIR/timecrate-public.asc"
-    gpg_tc --armor --export-secret-keys "$fpr" > "$SECRET_ESCROW"
-    chmod 600 "$SECRET_ESCROW"
-    log "recipient fingerprint: $fpr"
-  fi
-  # signing keypair (v1.3.0) — idempotent: existing installs get it on their next `init` run
-  local sfpr
-  sfpr="$(cat "$SIGNING_FILE" 2>/dev/null || true)"
-  if [ -n "$sfpr" ] && gpg_tc --list-secret-keys "$sfpr" >/dev/null 2>&1; then
-    log "signing key already configured: $sfpr"
-  else
-    log "generating STANDALONE signing keypair (RSA-4096; not a subkey — must survive 'harden')…"
-    # KEY_CREATED gives gpg's own answer for the new fpr — race-free (no before/after diff)
-    sfpr="$(gpg_tc --status-fd 1 --gen-key <<KEYSPEC | awk '/^\[GNUPG:\] KEY_CREATED/{print $4; exit}'
+      local fpr; fpr="$(gpg_tc --list-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')"
+      printf '%s\n' "$fpr" > "$RECIPIENTS_FILE"
+      gpg_tc --armor --export "$fpr"             > "$CONF_DIR/timecrate-public.asc"
+      gpg_tc --armor --export-secret-keys "$fpr" > "$SECRET_ESCROW"
+      chmod 600 "$SECRET_ESCROW"
+      log "legacy GPG recipient fingerprint: $fpr"
+    fi
+    local sfpr
+    sfpr="$(cat "$SIGNING_FILE" 2>/dev/null || true)"
+    if [ -n "$sfpr" ] && gpg_tc --list-secret-keys "$sfpr" >/dev/null 2>&1; then
+      log "legacy GPG signing key already configured: $sfpr"
+    else
+      log "generating STANDALONE legacy GPG signing keypair (RSA-4096; survives 'harden')…"
+      sfpr="$(gpg_tc --status-fd 1 --gen-key <<KEYSPEC | awk '/^\[GNUPG:\] KEY_CREATED/{print $4; exit}'
 %no-protection
 Key-Type: RSA
 Key-Length: 4096
@@ -1342,68 +1430,68 @@ Expire-Date: 0
 %commit
 KEYSPEC
 )"
-    [ -n "$sfpr" ] || die "could not determine the new signing key fingerprint (no KEY_CREATED)"
-    printf '%s\n' "$sfpr" > "$SIGNING_FILE"
-    gpg_tc --armor --export "$sfpr" > "$SIGNING_PUB"
-    chmod 644 "$SIGNING_PUB"
-    log "signing key: $sfpr — every kit is now signed; restore verifies BEFORE extracting."
-    log "PUBLIC key exported to $SIGNING_PUB — add it to the escrow sheet ('$SELF escrow-doc')"
-    log "  and keep a copy beside the escrowed secret key. It is public: no secret escrow needed."
+      [ -n "$sfpr" ] || die "could not determine the new signing key fingerprint (no KEY_CREATED)"
+      printf '%s\n' "$sfpr" > "$SIGNING_FILE"
+      gpg_tc --armor --export "$sfpr" > "$SIGNING_PUB"
+      chmod 644 "$SIGNING_PUB"
+      log "legacy GPG signing key: $sfpr"
+    fi
   fi
-  # PQ keypair (ML-KEM-1024) — idempotent like the signing key. Failure never blocks a classic
-  # setup: hybrid kits simply stay unavailable until `pq init` succeeds.
-  pq_init || warn "PQ key not created — hybrid kits stay unavailable until '$SELF pq init' succeeds"
+
+  local escrow_display="$PQ_SECRET"
+  [ -s "$MCELIECE_SECRET" ] && escrow_display="$escrow_display  (+ $MCELIECE_SECRET)"
+  [ "$want_classic" = 1 ] && [ -s "$SECRET_ESCROW" ] && escrow_display="$escrow_display  (+ $SECRET_ESCROW)"
   cat <<EOF
 
-  ┌─ ESCROW THE DECRYPTION KEY (do this NOW) ────────────────────────────────┐
-  │ The secret key is the ONLY thing that can decrypt your backups.           │
-  │ It is NOT in the backups (chicken-and-egg). Copy it OFF this machine:     │
+  ┌─ ESCROW YOUR DECRYPTION KEY(S) (do this NOW) ────────────────────────────┐
+  │ Your secret key(s) are the ONLY thing that can decrypt your backups.      │
+  │ They are NOT in the backups. Generate a recovery sheet and move it OFF    │
+  │ this machine:                                                             │
   │                                                                           │
-  │     $SECRET_ESCROW
+  │     $SELF escrow-doc --format pdf                                         │
+  │     $escrow_display
   │                                                                           │
-  │   → password manager / printed / USB kept off this machine.                     │
-  │ Then optionally run:  sudo $SELF harden   (deletes the on-box secret key  │
-  │   so this box can only ENCRYPT, never decrypt — compromise-resistant).      │
+  │   → password manager / printed sheet + QR / USB kept off this machine.    │
+  │ Then optionally run:  sudo $SELF harden   (deletes on-box decryption      │
+  │   secrets so this box can only ENCRYPT, never decrypt).                   │
   └───────────────────────────────────────────────────────────────────────────┘
 
   Cloud remote: configure once with  $SELF remote connect  (rclone remote '${REMOTE%%:*}').
-  Current REMOTE target: $REMOTE
+  Current REMOTE target: $REMOTE   Posture: $CRYPTO
 EOF
   [ "$TC_USER_PINNED" = 1 ] || log "one more step: the nightly backup does not yet know whose machine this is. Tell it:  sudo $SELF config set-user $TC_USER"
   write_status
 }
 
 cmd_harden(){
-  # "Encrypt-only" is only true if EVERY on-box decryption secret goes too — deleting the keyring
-  # entry while timecrate-secret.asc, pq-secret.pem, mceliece-secret.pem or an escrow sheet stays
-  # on disk leaves the box one import from decrypting everything. Shredding is irreversible, so it
-  # is gated on confirmed escrow and programmatic off-box verification (or --offbox-verified).
-  as_user test -f "$SECRET_ESCROW" || die "escrow file $SECRET_ESCROW missing — refusing to harden before you have it"
-  read_escrow
+  # "Encrypt-only" is only true if EVERY on-box decryption secret goes too — shredding is
+  # irreversible, so it is gated on confirmed escrow and programmatic off-box verification
+  # (or --offbox-verified). Works for pure-PQE installs (no GPG) and upgraded hosts alike.
+  local has_gpg_sec=0 has_pq_sec=0 has_mc_sec=0
+  as_user test -f "$SECRET_ESCROW" && has_gpg_sec=1
+  as_user test -f "$PQ_SECRET" && has_pq_sec=1
+  as_user test -f "$MCELIECE_SECRET" && has_mc_sec=1
+  if [ "$has_gpg_sec" = 0 ] && [ "$has_pq_sec" = 0 ] && [ "$has_mc_sec" = 0 ]; then
+    die "no on-box decryption secret key found ($PQ_SECRET / $MCELIECE_SECRET / $SECRET_ESCROW) — already hardened or not initialized"
+  fi
   local _cur _cur_pq _cur_mc
   _cur="$(user_line "$RECIPIENTS_FILE" || true)"
   _cur_pq="$(pq_fpr || true)"
   _cur_mc="$(mceliece_fpr || true)"
-  case "$ESC_STATE" in
+  escrow_eval_state "$_cur" "$_cur_pq" "$_cur_mc" "$(pq_sign_fpr || true)"
+  case "$ESC_EVAL" in
     none)
       die "escrow NOT confirmed — run '$SELF recovery-drill' (ideally with an off-box key copy), then 'sudo $SELF escrow-confirm', before hardening";;
     unknown)
-      die "the escrow marker predates v1.7.0 and does not record WHICH key it confirmed. Hardening destroys the only on-box copy of $_cur, so that marker is not enough: re-escrow it ('$SELF export-key --out <file>'), move that file off this machine, then 'sudo $SELF escrow-confirm' and try again";;
-    confirmed)
-      [ "$ESC_FPR" = "$_cur" ] || die "escrow was confirmed for $ESC_FPR but the current key is $_cur — re-escrow ('$SELF export-key --out <file>') and re-confirm before hardening"
-      if [ -n "$ESC_PQ_FPR" ] && [ -n "$_cur_pq" ] && [ "$ESC_PQ_FPR" != "$_cur_pq" ]; then
-        die "escrow was confirmed for PQ key $ESC_PQ_FPR but the current PQ key is $_cur_pq — re-issue '$SELF escrow-doc' and re-confirm before hardening"
-      fi
-      if [ -n "$ESC_MC_FPR" ] && [ -n "$_cur_mc" ] && [ "$ESC_MC_FPR" != "$_cur_mc" ]; then
-        die "escrow was confirmed for Classic McEliece key $ESC_MC_FPR but the current key is $_cur_mc — re-issue '$SELF escrow-doc' and re-confirm before hardening"
-      fi;;
+      die "the escrow marker predates v1.7.0 and does not record WHICH key it confirmed. Hardening destroys the only on-box copy, so that marker is not enough: re-escrow ('$SELF escrow-doc'), move it off this machine, then 'sudo $SELF escrow-confirm' and try again";;
+    stale)
+      die "escrow confirmation is STALE (confirmed for ${ESC_FPR:-${ESC_PQ_FPR:-?}}) — current keys changed since last confirmation; re-issue '$SELF escrow-doc' and 'sudo $SELF escrow-confirm' before hardening";;
+    confirmed) ;;
   esac
-  local fpr h pq_h=""
-  fpr="$_cur"
-  h="$(user_cat "$SECRET_ESCROW" | sha256sum | cut -d' ' -f1)"
-  local has_pq_sec=0 has_mc_sec=0
-  as_user test -f "$PQ_SECRET" && { has_pq_sec=1; pq_h="$(user_cat "$PQ_SECRET" | sha256sum | cut -d' ' -f1)"; }
-  as_user test -f "$MCELIECE_SECRET" && has_mc_sec=1
+  local fpr="$_cur" h="" pq_h="" mc_h=""
+  [ "$has_gpg_sec" = 1 ] && h="$(user_cat "$SECRET_ESCROW" | sha256sum | cut -d' ' -f1)"
+  [ "$has_pq_sec" = 1 ]  && pq_h="$(user_cat "$PQ_SECRET" | sha256sum | cut -d' ' -f1)"
+  [ "$has_mc_sec" = 1 ]  && mc_h="$(user_cat "$MCELIECE_SECRET" | sha256sum | cut -d' ' -f1)"
 
   # PROGRAMMATIC off-box verification — .escrow-confirmed can be satisfied by an on-box drill,
   # so before the one irreversible act we independently prove a wipe-surviving copy exists NOW.
@@ -1415,20 +1503,28 @@ cmd_harden(){
     mc_verified="$verified"
   else
     if [ -n "$ESCROW_SSH" ]; then
-      local remote_h esc_q; local -a idargs=()
+      local -a idargs=()
       [ -n "$ESCROW_SSH_KEY" ] && idargs=(-i "$ESCROW_SSH_KEY")
-      esc_q="$(ssh_sq "$ESCROW_SSH_PATH")"
-      remote_h="$(timeout 15 as_user ssh "${idargs[@]}" -o BatchMode=yes -o ConnectTimeout=8 \
-              "$ESCROW_SSH" "sha256sum $esc_q 2>/dev/null | cut -d' ' -f1" 2>/dev/null || true)"
-      [ "$remote_h" = "$h" ] && verified="off-box copy on $ESCROW_SSH matches (sha256)"
+      if [ "$has_gpg_sec" = 1 ] && [ -n "$ESCROW_SSH_PATH" ]; then
+        local remote_h esc_q; esc_q="$(ssh_sq "$ESCROW_SSH_PATH")"
+        remote_h="$(timeout 15 as_user ssh "${idargs[@]}" -o BatchMode=yes -o ConnectTimeout=8 \
+                "$ESCROW_SSH" "sha256sum $esc_q 2>/dev/null | cut -d' ' -f1" 2>/dev/null || true)"
+        [ "$remote_h" = "$h" ] && verified="off-box GPG copy on $ESCROW_SSH matches (sha256)"
+      fi
       if [ "$has_pq_sec" = 1 ] && [ -n "$ESCROW_SSH_PQ_PATH" ]; then
         local remote_pqh pq_q; pq_q="$(ssh_sq "$ESCROW_SSH_PQ_PATH")"
         remote_pqh="$(timeout 15 as_user ssh "${idargs[@]}" -o BatchMode=yes -o ConnectTimeout=8 \
                 "$ESCROW_SSH" "sha256sum $pq_q 2>/dev/null | cut -d' ' -f1" 2>/dev/null || true)"
         [ "$remote_pqh" = "$pq_h" ] && pq_verified="off-box PQ copy on $ESCROW_SSH matches (sha256)"
       fi
+      if [ "$has_mc_sec" = 1 ] && [ -n "$ESCROW_SSH_MCELIECE_PATH" ]; then
+        local remote_mch mc_q; mc_q="$(ssh_sq "$ESCROW_SSH_MCELIECE_PATH")"
+        remote_mch="$(timeout 15 as_user ssh "${idargs[@]}" -o BatchMode=yes -o ConnectTimeout=8 \
+                "$ESCROW_SSH" "sha256sum $mc_q 2>/dev/null | cut -d' ' -f1" 2>/dev/null || true)"
+        [ "$remote_mch" = "$mc_h" ] && mc_verified="off-box Classic McEliece copy on $ESCROW_SSH matches (sha256)"
+      fi
     fi
-    if [ -z "$verified" ] && [ -n "$ESCROW_KEY_CMD" ]; then
+    if [ -z "$verified" ] && [ "$has_gpg_sec" = 1 ] && [ -n "$ESCROW_KEY_CMD" ]; then
       [ "$(escrow_key_fpr)" = "$fpr" ] && verified="TIMECRATE_ESCROW_KEY_CMD returns secret key $fpr"
     fi
     if [ -z "$pq_verified" ] && [ "$has_pq_sec" = 1 ] && [ -n "$PQ_ESCROW_KEY_CMD" ]; then
@@ -1437,23 +1533,25 @@ cmd_harden(){
     if [ -z "$mc_verified" ] && [ "$has_mc_sec" = 1 ] && [ -n "$MCELIECE_ESCROW_KEY_CMD" ]; then
       [ "$(mceliece_escrow_key_fpr)" = "$_cur_mc" ] && mc_verified="TIMECRATE_MCELIECE_ESCROW_KEY_CMD returns Classic McEliece secret $_cur_mc"
     fi
-    [ -n "$verified" ] || die "could not verify ANY off-box escrow copy (${ESCROW_SSH:+$ESCROW_SSH unreachable or mismatched; }${ESCROW_KEY_CMD:+TIMECRATE_ESCROW_KEY_CMD did not return this key; }set TIMECRATE_ESCROW_SSH or TIMECRATE_ESCROW_KEY_CMD) — fix that first, or hand-verify the printed sheet and rerun: sudo $SELF harden --offbox-verified"
-    case "$CRYPTO" in
-      hybrid|hybrid-pq1|hybrid-mceliece)
-        if [ "$has_pq_sec" = 1 ] && [ -z "$pq_verified" ]; then
-          die "posture is $CRYPTO and $PQ_SECRET is on this box, but no off-box PQ copy was verified — set TIMECRATE_PQ_ESCROW_KEY_CMD (or TIMECRATE_ESCROW_SSH_PQ_PATH), or hand-verify the printed recovery sheet and rerun: sudo $SELF harden --offbox-verified"
-        fi ;;
-    esac
-    if [ "$CRYPTO" = hybrid-mceliece ] && [ "$has_mc_sec" = 1 ] && [ -z "$mc_verified" ]; then
-      die "posture is hybrid-mceliece and $MCELIECE_SECRET is on this box, but no off-box Classic McEliece copy was verified — set TIMECRATE_MCELIECE_ESCROW_KEY_CMD, or hand-verify the recovery sheet and rerun: sudo $SELF harden --offbox-verified"
+    if [ "$has_gpg_sec" = 1 ] && [ -z "$verified" ]; then
+      die "could not verify ANY off-box escrow copy (${ESCROW_SSH:+$ESCROW_SSH unreachable or mismatched; }${ESCROW_KEY_CMD:+TIMECRATE_ESCROW_KEY_CMD did not return this key; }set TIMECRATE_ESCROW_SSH or TIMECRATE_ESCROW_KEY_CMD) — fix that first, or hand-verify the printed sheet and rerun: sudo $SELF harden --offbox-verified"
+    fi
+    if [ "$has_pq_sec" = 1 ] && [ -z "$pq_verified" ]; then
+      die "could not verify off-box PQ escrow copy for $PQ_SECRET — set TIMECRATE_PQ_ESCROW_KEY_CMD (or TIMECRATE_ESCROW_SSH + TIMECRATE_ESCROW_SSH_PQ_PATH), or hand-verify the printed recovery sheet and rerun: sudo $SELF harden --offbox-verified"
+    fi
+    if [ "$has_mc_sec" = 1 ] && [ -z "$mc_verified" ]; then
+      die "could not verify off-box Classic McEliece escrow copy for $MCELIECE_SECRET — set TIMECRATE_MCELIECE_ESCROW_KEY_CMD (or TIMECRATE_ESCROW_SSH_MCELIECE_PATH), or hand-verify the recovery sheet and rerun: sudo $SELF harden --offbox-verified"
     fi
   fi
 
-  local -a to_shred=("$SECRET_ESCROW")
-  [ "$has_pq_sec" = 1 ] && to_shred+=("$PQ_SECRET")
-  [ "$has_mc_sec" = 1 ] && to_shred+=("$MCELIECE_SECRET")
+  local -a to_shred=()
+  [ "$has_pq_sec" = 1 ]  && to_shred+=("$PQ_SECRET")
+  [ "$has_mc_sec" = 1 ]  && to_shred+=("$MCELIECE_SECRET")
+  [ "$has_gpg_sec" = 1 ] && to_shred+=("$SECRET_ESCROW")
   local docf
-  for docf in "$CONF_DIR"/timecrate-ESCROW-DOC.txt "$CONF_DIR"/timecrate-ESCROW-DOC.pdf "$CONF_DIR"/timecrate-ESCROW-DOC.qr.png; do
+  for docf in "$CONF_DIR"/timecrate-ESCROW-DOC.txt "$CONF_DIR"/timecrate-ESCROW-DOC.pdf \
+              "$CONF_DIR"/timecrate-ESCROW-DOC.qr.png "$CONF_DIR"/timecrate-ESCROW-DOC.pq-secret.qr.png \
+              "$CONF_DIR"/timecrate-ESCROW-DOC.pq-sign-pub.qr.png; do
     as_user test -f "$docf" && to_shred+=("$docf")
   done
 
@@ -1461,14 +1559,16 @@ cmd_harden(){
 
   harden deletes the on-box decryption secret key(s) AND shreds:
 $(printf '      %s\n' "${to_shred[@]}")
-  (Signing secrets — GPG signing key and PQ SLH-DSA signing key — are KEPT so nightly backups stay signed.)
+  (Signing secrets — PQ SLH-DSA signing key$([ "$has_gpg_sec" = 1 ] && echo ' and legacy GPG signing key') — are KEPT so nightly backups stay signed.)
   After this, ONLY off-box escrow copies can ever decrypt a backup.
 
-  Off-box escrow verified: $verified
-  GPG escrow sha256 (for your own cross-check): $h
 EOF
-  [ -z "$pq_verified" ] || printf '  Off-box PQ escrow verified:  %s\n' "$pq_verified"
-  [ -z "$mc_verified" ] || printf '  Off-box McEliece verified:   %s\n' "$mc_verified"
+  [ -z "$pq_verified" ] || printf '  Off-box PQ escrow verified:  %s (sha256: %s)\n' "$pq_verified" "${pq_h:-n/a}"
+  [ -z "$mc_verified" ] || printf '  Off-box McEliece verified:   %s (sha256: %s)\n' "$mc_verified" "${mc_h:-n/a}"
+  if [ "$has_gpg_sec" = 1 ]; then
+    printf '  Off-box escrow verified: %s\n' "$verified"
+    printf '  GPG escrow sha256 (for your own cross-check): %s\n' "$h"
+  fi
   cat <<EOF
   (every copy you hold — another machine, a secret manager, the printed escrow sheet — is now
    the ONLY way back. Confirm you can still reach at least two of them.)
@@ -1477,8 +1577,10 @@ EOF
   local ans=""; printf 'Type SHRED to proceed (anything else aborts): '
   read -r ans || die "no confirmation input — aborted, nothing deleted"
   [ "$ans" = SHRED ] || die "aborted — nothing deleted"
-  gpg_tc --pinentry-mode loopback --passphrase '' --yes --delete-secret-keys "$fpr"
-  as_user env GNUPGHOME="$GNUPGHOME_TC" gpgconf --kill gpg-agent >/dev/null 2>&1 || true
+  if [ "$has_gpg_sec" = 1 ] && [ -n "$fpr" ] && have gpg; then
+    gpg_tc --pinentry-mode loopback --passphrase '' --yes --delete-secret-keys "$fpr" || true
+    as_user env GNUPGHOME="$GNUPGHOME_TC" gpgconf --kill gpg-agent >/dev/null 2>&1 || true
+  fi
   # as the account: the names are in its home, and root shredding whatever they point at is not a
   # thing to leave to the name
   local sf
@@ -1488,8 +1590,8 @@ EOF
   done
   write_signer_pin || warn "could not write root-owned signer pin $SIGNER_PIN"
   write_status
-  log "on-box decryption secret key(s) deleted + ${#to_shred[@]} escrow file(s) shredded (GPG sha256 was $h). This box is now encrypt-only."
-  log "the scheduled drill now needs off-box key(s) — set TIMECRATE_ESCROW_KEY_CMD$([ "$has_pq_sec" = 1 ] && echo ' and TIMECRATE_PQ_ESCROW_KEY_CMD') (see timecrate(1))."
+  log "on-box decryption secret key(s) deleted + ${#to_shred[@]} escrow file(s) shredded. This box is now encrypt-only."
+  log "the scheduled drill now needs off-box key(s) — set TIMECRATE_PQ_ESCROW_KEY_CMD$([ "$has_mc_sec" = 1 ] && echo ' and TIMECRATE_MCELIECE_ESCROW_KEY_CMD')$([ "$has_gpg_sec" = 1 ] && echo ' and TIMECRATE_ESCROW_KEY_CMD') (see timecrate(1))."
 }
 
 # Trap-owned globals: single-quoted traps expand at RUN time, so they must reference globals —
@@ -1579,32 +1681,46 @@ cmd_backup(){
   # preflight guards (crypto checks skipped in --dry-run: it only previews the file set)
   local sfpr=""
   if [ "$dry" = 0 ]; then
-    # The keys are used as the account, so a keyring only root can read is no keyring. A release
-    # before 3.2.0 left one that way whenever init or import-key was run under sudo.
+    # The keys are read as the account, so a key store only root can read is unreadable.
     local blocker rfpr; blocker="$(keyring_blocker)"
     [ -z "$blocker" ] || die "$blocker cannot be read by $TC_USER, whose keys these are, so no kit can be encrypted or signed. Hand it back:  sudo chown -hR $TC_USER: $CONF_DIR"
-    rfpr="$(user_line "$RECIPIENTS_FILE" || true)"
-    [ -n "$rfpr" ] || die "run '$SELF init' first"
-    gpg_tc --list-keys "$rfpr" >/dev/null 2>&1 \
-      || die "recipient public key not in keyring $GNUPGHOME_TC"
-    # signing is REQUIRED as of v1.3.0 — an unsigned kit is indistinguishable from a forged one
-    sfpr="$(user_cat "$SIGNING_FILE" || true)"
-    { [ -n "$sfpr" ] && gpg_tc --list-secret-keys "$sfpr" >/dev/null 2>&1; } \
-      || die "signing key missing — run '$SELF init' once to mint it (v1.3.0 signs every kit)"
-    # PQ preflight BEFORE archiving so misconfigured PQ fails in 0.1s rather than after tar+zstd
-    case "$CRYPTO" in
-      hybrid|hybrid-mceliece)
-        [ -n "$PQ_HELPER" ] || die "TIMECRATE_CRYPTO=$CRYPTO requires pq-envelope.py helper"
-        pq_supported || die "TIMECRATE_CRYPTO=$CRYPTO requires OpenSSL 3.5+ with ML-KEM-1024"
-        as_user test -s "$PQ_PUBLIC" || die "TIMECRATE_CRYPTO=$CRYPTO but no PQ public key at $PQ_PUBLIC — run '$SELF pq init' first"
-        if [ "$CRYPTO" = hybrid-mceliece ]; then
-          pq_mceliece_supported || die "TIMECRATE_CRYPTO=hybrid-mceliece requires the 'mceliece' or 'python3-mceliece' package"
-          as_user test -s "$MCELIECE_PUBLIC" || die "TIMECRATE_CRYPTO=hybrid-mceliece but no Classic McEliece public key at $MCELIECE_PUBLIC — run '$SELF pq init --mceliece' first"
-        fi ;;
-      hybrid-pq1)
-        pq_supported || die "TIMECRATE_CRYPTO=hybrid-pq1 requires OpenSSL 3.5+ with ML-KEM-1024"
-        as_user test -s "$PQ_PUBLIC" || die "TIMECRATE_CRYPTO=hybrid-pq1 but no PQ public key at $PQ_PUBLIC — run '$SELF pq init' first" ;;
-    esac
+    if crypto_is_pure_pq; then
+      [ -n "$PQ_HELPER" ] || die "TIMECRATE_CRYPTO=$CRYPTO requires pq-envelope.py helper"
+      pq_supported || die "TIMECRATE_CRYPTO=$CRYPTO requires OpenSSL 3.5+ with ML-KEM-1024"
+      pq_sig_supported || die "TIMECRATE_CRYPTO=$CRYPTO requires OpenSSL 3.5+ with $PQ_SIGN_ALG"
+      as_user test -s "$PQ_PUBLIC" || die "no ML-KEM-1024 public key at $PQ_PUBLIC — run '$SELF init' first"
+      as_user test -s "$PQ_SIGN_SECRET" && as_user test -s "$PQ_SIGN_PUBLIC" \
+        || die "PQ signing key missing ($PQ_SIGN_SECRET / $PQ_SIGN_PUBLIC) — run '$SELF init' (or '$SELF pq init --signing'); full-PQE kits require $PQ_SIGN_ALG signatures"
+      if [ "$CRYPTO" = pq-mceliece ]; then
+        pq_mceliece_supported || die "TIMECRATE_CRYPTO=pq-mceliece requires the 'mceliece' or 'python3-mceliece' package"
+        as_user test -s "$MCELIECE_PUBLIC" || die "TIMECRATE_CRYPTO=pq-mceliece but no Classic McEliece public key at $MCELIECE_PUBLIC — run '$SELF pq init --mceliece' first"
+      fi
+    else
+      require_gpg
+      warn "TIMECRATE_CRYPTO=$CRYPTO is legacy (uses classical RSA-4096 GPG); migrate to full PQE with '$SELF pq enable pq' (or pq-mceliece)"
+      rfpr="$(user_line "$RECIPIENTS_FILE" || true)"
+      [ -n "$rfpr" ] || die "run '$SELF init --classic' first (or switch to full PQE: '$SELF pq enable pq')"
+      gpg_tc --list-keys "$rfpr" >/dev/null 2>&1 \
+        || die "recipient public key not in keyring $GNUPGHOME_TC"
+      # signing is REQUIRED as of v1.3.0 — an unsigned kit is indistinguishable from a forged one
+      sfpr="$(user_cat "$SIGNING_FILE" || true)"
+      { [ -n "$sfpr" ] && gpg_tc --list-secret-keys "$sfpr" >/dev/null 2>&1; } \
+        || die "signing key missing — run '$SELF init --classic' once to mint it"
+      # PQ preflight BEFORE archiving so misconfigured PQ fails in 0.1s rather than after tar+zstd
+      case "$CRYPTO" in
+        hybrid|hybrid-mceliece)
+          [ -n "$PQ_HELPER" ] || die "TIMECRATE_CRYPTO=$CRYPTO requires pq-envelope.py helper"
+          pq_supported || die "TIMECRATE_CRYPTO=$CRYPTO requires OpenSSL 3.5+ with ML-KEM-1024"
+          as_user test -s "$PQ_PUBLIC" || die "TIMECRATE_CRYPTO=$CRYPTO but no PQ public key at $PQ_PUBLIC — run '$SELF pq init' first"
+          if [ "$CRYPTO" = hybrid-mceliece ]; then
+            pq_mceliece_supported || die "TIMECRATE_CRYPTO=hybrid-mceliece requires the 'mceliece' or 'python3-mceliece' package"
+            as_user test -s "$MCELIECE_PUBLIC" || die "TIMECRATE_CRYPTO=hybrid-mceliece but no Classic McEliece public key at $MCELIECE_PUBLIC — run '$SELF pq init --mceliece' first"
+          fi ;;
+        hybrid-pq1)
+          pq_supported || die "TIMECRATE_CRYPTO=hybrid-pq1 requires OpenSSL 3.5+ with ML-KEM-1024"
+          as_user test -s "$PQ_PUBLIC" || die "TIMECRATE_CRYPTO=hybrid-pq1 but no PQ public key at $PQ_PUBLIC — run '$SELF pq init' first" ;;
+      esac
+    fi
     [ -f "$CONF_DIR/.escrow-confirmed" ] || warn "KEY ESCROW NOT CONFIRMED — if the secret key is lost these backups are unrecoverable. Prove it with '$SELF recovery-drill', then '$SELF escrow-confirm'."
     # data-completeness guard: local-only git work NOT in the kit (kit excludes .git → unpushed commits are lost)
     # the list may come from the per-user file: split it without globbing, and look as the account
@@ -1682,80 +1798,120 @@ cmd_backup(){
   done
   [ -z "$kit_gap" ] || warn "REMOTE-ALERT: kit is INCOMPLETE — restore from it will be degraded; manifest(s):$kit_gap"
 
-  kit="$STAGING_ROOT/${PREFIX}-${ts}.tar.zst.gpg"
-  sha="$kit.sha256"
-  # write to .part and mv only after the pipeline's exit codes check out: SIGKILL/power-loss
-  # (no EXIT trap) then leaves a sweepable *.part, never a plausible-looking half-kit
-  BK_UNCOMMITTED=("$kit.part" "$sha.part")
-  local -a recips; mapfile -t recips < <(recipient_args)
-
-  if [ "$CRYPTO" = hybrid ] || [ "$CRYPTO" = hybrid-mceliece ]; then
-    pq_format="pq2"
+  local meta_cipher="$CIPHER"
+  if crypto_is_pure_pq; then
+    kit="$STAGING_ROOT/${PREFIX}-${ts}.tar.zst.pq"
+    sha="$kit.sha256"
+    BK_UNCOMMITTED=("$kit.part" "$sha.part")
+    pq_format="pq3"
+    meta_cipher="AES-256-GCM"
     local pkd="$stage/.pqkeys"; mkdir -p "$pkd"; chmod 700 "$pkd"
     stage_user_file "$PQ_PUBLIC" "$pkd/ml.pub" 644 || die "could not read PQ public key $PQ_PUBLIC"
-    local -a pqargs=(wrap --input - --output - --ml-kem-pub "$pkd/ml.pub"
+    stage_user_file "$PQ_SIGN_SECRET" "$pkd/sig.sec" 600 || die "could not read PQ signing secret $PQ_SIGN_SECRET"
+    stage_user_file "$PQ_SIGN_PUBLIC" "$pkd/sig.pub" 644 || die "could not read PQ signing public key $PQ_SIGN_PUBLIC"
+    local -a pqargs=(wrap --format pq3 --payload tar.zst --input - --output -
+                     --ml-kem-pub "$pkd/ml.pub"
+                     --sig-secret "$pkd/sig.sec" --sig-public "$pkd/sig.pub"
                      --sha256-out "$sha.part" --sha256-name "$(basename "$kit")")
     local pqdesc="ML-KEM-1024"
-    if [ "$CRYPTO" = hybrid-mceliece ]; then
+    if [ "$CRYPTO" = pq-mceliece ]; then
       stage_user_file "$MCELIECE_PUBLIC" "$pkd/mc.pub" 644 || die "could not read Classic McEliece public key $MCELIECE_PUBLIC"
       pqargs+=(--mceliece-pub "$pkd/mc.pub")
       pqdesc="$pqdesc + $MCELIECE_ALG"
     fi
-    if as_user test -s "$PQ_SIGN_SECRET" 2>/dev/null; then
-      stage_user_file "$PQ_SIGN_SECRET" "$pkd/sig.sec" 600 || die "could not read PQ signing secret $PQ_SIGN_SECRET"
-      pqargs+=(--sig-secret "$pkd/sig.sec")
-      if as_user test -s "$PQ_SIGN_PUBLIC" 2>/dev/null; then
-        stage_user_file "$PQ_SIGN_PUBLIC" "$pkd/sig.pub" 644 && pqargs+=(--sig-public "$pkd/sig.pub")
-      fi
-      pqdesc="$pqdesc + $PQ_SIGN_ALG"
-    elif pq_sig_supported; then
-      log "note: PQ signing key not yet initialized — run '$SELF pq init --signing' to add $PQ_SIGN_ALG signatures"
-    fi
-    log "archive (tar full-fidelity) → zstd -T0 --long=$ZSTD_LONG -$ZSTD_LEVEL → gpg $CIPHER → PQ2 ($pqdesc + AES-256-GCM AEAD)…"
+    pqdesc="$pqdesc + $PQ_SIGN_ALG"
+    # Full PQE: the entire tar | zstd | PQ3 pipeline runs as root (reading only staged PEM keys),
+    # so unencrypted root backup data never crosses into an unprivileged process.
+    log "archive (tar full-fidelity) → zstd -T0 --long=$ZSTD_LONG -$ZSTD_LEVEL → PQ3 ($pqdesc + AES-256-GCM AEAD)…"
     set +e
     tar "${TARBASE[@]}" --exclude-from=<(build_exclude) -cf - \
           -C / --files-from=<(build_include) \
           -C "$stage" "$MANIFESTS" \
       | zstd -T0 "--long=$ZSTD_LONG" "-$ZSTD_LEVEL" \
-      | gpg_tc --yes --trust-model always \
-          --cipher-algo "$CIPHER" --compress-algo none \
-          --sign -u "$sfpr" -e "${recips[@]}" \
       | python3 "$PQ_HELPER" "${pqargs[@]}" > "$kit.part"
     local -a rc=("${PIPESTATUS[@]}"); set -e
     rm -rf "$pkd"
     [ "${rc[0]:-9}" -le 1 ] || die "tar failed (exit ${rc[0]})"
     [ "${rc[1]:-9}" = 0 ]   || die "zstd failed (exit ${rc[1]})"
-    [ "${rc[2]:-9}" = 0 ]   || die "gpg failed (exit ${rc[2]})"
-    [ "${rc[3]:-9}" = 0 ]   || die "PQ2 envelope wrap failed (exit ${rc[3]})"
+    [ "${rc[2]:-9}" = 0 ]   || die "PQ3 envelope wrap failed (exit ${rc[2]})"
     mv "$kit.part" "$kit"
     mv "$sha.part" "$sha"
   else
-    log "archive (tar full-fidelity) → zstd -T0 --long=$ZSTD_LONG -$ZSTD_LEVEL → gpg $CIPHER (AES-NI)…"
-    set +e
-    tar "${TARBASE[@]}" --exclude-from=<(build_exclude) -cf - \
-          -C / --files-from=<(build_include) \
-          -C "$stage" "$MANIFESTS" \
-      | zstd -T0 "--long=$ZSTD_LONG" "-$ZSTD_LEVEL" \
-      | gpg_tc --yes --trust-model always \
-          --cipher-algo "$CIPHER" --compress-algo none \
-          --sign -u "$sfpr" -e "${recips[@]}" > "$kit.part"
-    local -a rc=("${PIPESTATUS[@]}"); set -e
-    [ "${rc[0]:-9}" -le 1 ] || die "tar failed (exit ${rc[0]})"
-    [ "${rc[1]:-9}" = 0 ]   || die "zstd failed (exit ${rc[1]})"
-    [ "${rc[2]:-9}" = 0 ]   || die "gpg failed (exit ${rc[2]})"
-    mv "$kit.part" "$kit"
-    if [ "$CRYPTO" = hybrid-pq1 ]; then
-      pq_format="pq1"
-      log "wrapping kit in the legacy PQ1 envelope (ML-KEM-1024 + AES-256)…"
-      pq1_wrap "$kit"
+    kit="$STAGING_ROOT/${PREFIX}-${ts}.tar.zst.gpg"
+    sha="$kit.sha256"
+    # write to .part and mv only after the pipeline's exit codes check out: SIGKILL/power-loss
+    # (no EXIT trap) then leaves a sweepable *.part, never a plausible-looking half-kit
+    BK_UNCOMMITTED=("$kit.part" "$sha.part")
+    local -a recips; mapfile -t recips < <(recipient_args)
+
+    if [ "$CRYPTO" = hybrid ] || [ "$CRYPTO" = hybrid-mceliece ]; then
+      pq_format="pq2"
+      local pkd="$stage/.pqkeys"; mkdir -p "$pkd"; chmod 700 "$pkd"
+      stage_user_file "$PQ_PUBLIC" "$pkd/ml.pub" 644 || die "could not read PQ public key $PQ_PUBLIC"
+      local -a pqargs=(wrap --format pq2 --payload gpg --input - --output - --ml-kem-pub "$pkd/ml.pub"
+                       --sha256-out "$sha.part" --sha256-name "$(basename "$kit")")
+      local pqdesc="ML-KEM-1024"
+      if [ "$CRYPTO" = hybrid-mceliece ]; then
+        stage_user_file "$MCELIECE_PUBLIC" "$pkd/mc.pub" 644 || die "could not read Classic McEliece public key $MCELIECE_PUBLIC"
+        pqargs+=(--mceliece-pub "$pkd/mc.pub")
+        pqdesc="$pqdesc + $MCELIECE_ALG"
+      fi
+      if as_user test -s "$PQ_SIGN_SECRET" 2>/dev/null; then
+        stage_user_file "$PQ_SIGN_SECRET" "$pkd/sig.sec" 600 || die "could not read PQ signing secret $PQ_SIGN_SECRET"
+        pqargs+=(--sig-secret "$pkd/sig.sec")
+        if as_user test -s "$PQ_SIGN_PUBLIC" 2>/dev/null; then
+          stage_user_file "$PQ_SIGN_PUBLIC" "$pkd/sig.pub" 644 && pqargs+=(--sig-public "$pkd/sig.pub")
+        fi
+        pqdesc="$pqdesc + $PQ_SIGN_ALG"
+      elif pq_sig_supported; then
+        log "note: PQ signing key not yet initialized — run '$SELF pq init --signing' to add $PQ_SIGN_ALG signatures"
+      fi
+      log "archive (tar full-fidelity) → zstd -T0 --long=$ZSTD_LONG -$ZSTD_LEVEL → gpg $CIPHER → PQ2 ($pqdesc + AES-256-GCM AEAD)…"
+      set +e
+      tar "${TARBASE[@]}" --exclude-from=<(build_exclude) -cf - \
+            -C / --files-from=<(build_include) \
+            -C "$stage" "$MANIFESTS" \
+        | zstd -T0 "--long=$ZSTD_LONG" "-$ZSTD_LEVEL" \
+        | gpg_tc --yes --trust-model always \
+            --cipher-algo "$CIPHER" --compress-algo none \
+            --sign -u "$sfpr" -e "${recips[@]}" \
+        | python3 "$PQ_HELPER" "${pqargs[@]}" > "$kit.part"
+      local -a rc=("${PIPESTATUS[@]}"); set -e
+      rm -rf "$pkd"
+      [ "${rc[0]:-9}" -le 1 ] || die "tar failed (exit ${rc[0]})"
+      [ "${rc[1]:-9}" = 0 ]   || die "zstd failed (exit ${rc[1]})"
+      [ "${rc[2]:-9}" = 0 ]   || die "gpg failed (exit ${rc[2]})"
+      [ "${rc[3]:-9}" = 0 ]   || die "PQ2 envelope wrap failed (exit ${rc[3]})"
+      mv "$kit.part" "$kit"
+      mv "$sha.part" "$sha"
+    else
+      log "archive (tar full-fidelity) → zstd -T0 --long=$ZSTD_LONG -$ZSTD_LEVEL → gpg $CIPHER (AES-NI)…"
+      set +e
+      tar "${TARBASE[@]}" --exclude-from=<(build_exclude) -cf - \
+            -C / --files-from=<(build_include) \
+            -C "$stage" "$MANIFESTS" \
+        | zstd -T0 "--long=$ZSTD_LONG" "-$ZSTD_LEVEL" \
+        | gpg_tc --yes --trust-model always \
+            --cipher-algo "$CIPHER" --compress-algo none \
+            --sign -u "$sfpr" -e "${recips[@]}" > "$kit.part"
+      local -a rc=("${PIPESTATUS[@]}"); set -e
+      [ "${rc[0]:-9}" -le 1 ] || die "tar failed (exit ${rc[0]})"
+      [ "${rc[1]:-9}" = 0 ]   || die "zstd failed (exit ${rc[1]})"
+      [ "${rc[2]:-9}" = 0 ]   || die "gpg failed (exit ${rc[2]})"
+      mv "$kit.part" "$kit"
+      if [ "$CRYPTO" = hybrid-pq1 ]; then
+        pq_format="pq1"
+        log "wrapping kit in the legacy PQ1 envelope (ML-KEM-1024 + AES-256)…"
+        pq1_wrap "$kit"
+      fi
+      ( cd "$STAGING_ROOT" && sha256sum "$(basename "$kit")" ) > "$sha"
     fi
-    ( cd "$STAGING_ROOT" && sha256sum "$(basename "$kit")" ) > "$sha"
   fi
 
   meta="$STAGING_ROOT/${PREFIX}-${ts}.meta.json"
   local kbytes; kbytes="$(stat -c %s "$kit")"
   printf '{"prefix":"%s","ts":"%s","host":"%s","version":"%s","cipher":"%s","crypto":"%s","pq_format":"%s","zstd_level":%s,"zstd_long":%s,"bytes":%s,"sha256":"%s"}\n' \
-    "$PREFIX" "$ts" "$(hostname)" "$VERSION" "$CIPHER" "$CRYPTO" "$pq_format" "$ZSTD_LEVEL" "$ZSTD_LONG" \
+    "$PREFIX" "$ts" "$(hostname)" "$VERSION" "$meta_cipher" "$CRYPTO" "$pq_format" "$ZSTD_LEVEL" "$ZSTD_LONG" \
     "$kbytes" "$(cut -d' ' -f1 "$sha")" > "$meta"
   # the kit is now COMPLETE — from here on it must survive any failure (a failed upload must
   # never let the EXIT trap delete the only copy that exists anywhere)
@@ -1973,7 +2129,7 @@ prune_remote(){
       warn "retention: just-uploaded kit $f fell into the prune window (clock rollback?) — keeping it"
       continue
     fi
-    local base="${f%.tar.zst.gpg}"
+    local base; base="$(kit_strip_ext "$f")"
     log "retention[$remote]: dropping $f"
     # A kit that could not be deleted is still there, and the anchor's count must still hold it:
     # one recorded as gone is one that can be deleted later without the count falling short.
@@ -1981,7 +2137,7 @@ prune_remote(){
     local drc=0; rc delete "$remote/$f" 2>/dev/null || drc=$?
     case "$drc" in 0|3|4) dropped=$((dropped+1));;
       *) warn "retention[$remote]: could not delete $f — it stays, and is tried again at the next backup"; continue;; esac
-    rc delete "$remote/$base.tar.zst.gpg.sha256" 2>/dev/null || true
+    rc delete "$remote/$f.sha256" 2>/dev/null || true
     rc delete "$remote/$base.meta.json" 2>/dev/null || true
   done <<< "$old"
   PRUNED="$dropped"
@@ -2083,7 +2239,7 @@ cmd_restore(){
     # only canonical kit names carry a comparable timestamp — a hand-renamed --local file
     # (kit.gpg etc.) must not false-trigger the guard and train the operator to reach for --force
     case "$kb" in
-      "${PREFIX}-"*.tar.zst.gpg|"${LEGACY_PREFIX}-"*.tar.zst.gpg)
+      "${PREFIX}-"*.tar.zst.pq|"${PREFIX}-"*.tar.zst.gpg|"${LEGACY_PREFIX}-"*.tar.zst.gpg)
         if [ -n "$exp" ] && kit_older "$kb" "$exp"; then
           warn "ROLLBACK GUARD: $kb is OLDER than the newest recorded kit ($exp)"
           [ "$force" = 1 ] || die "refusing to restore an older kit — intentional (point-in-time recovery)? rerun with --force"
@@ -2279,80 +2435,73 @@ cmd_verify(){
 
 cmd_demo(){
   require_tools
+  [ -n "$PQ_HELPER" ] || die "demo requires pq-envelope.py helper"
+  pq_supported || die "demo requires OpenSSL 3.5+ with ML-KEM-1024"
+  pq_sig_supported || die "demo requires OpenSSL 3.5+ with $PQ_SIGN_ALG"
   local t; t="$(mktemp -d)"; TC_TMP="$t"; trap 'rm -rf -- "$TC_TMP"' EXIT
-  local Ge="$t/gpg-enc" Gd="$t/gpg-dec"; mkdir -p "$Ge" "$Gd"; chmod 700 "$Ge" "$Gd"
-  GNUPGHOME="$Ge" gpg --batch --gen-key >/dev/null 2>&1 <<'KEYSPEC'
-%no-protection
-Key-Type: RSA
-Key-Length: 3072
-Key-Usage: cert
-Subkey-Type: RSA
-Subkey-Length: 3072
-Subkey-Usage: encrypt
-Name-Real: timecrate-demo
-Expire-Date: 0
-%commit
-KEYSPEC
-  local fpr; fpr="$(GNUPGHOME="$Ge" gpg --list-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')"
-  # standalone SIGNING keypair (the v1.3.0 authenticity chain)
-  GNUPGHOME="$Ge" gpg --batch --gen-key >/dev/null 2>&1 <<'KEYSPEC'
-%no-protection
-Key-Type: RSA
-Key-Length: 3072
-Key-Usage: sign
-Name-Real: timecrate-demo-sign
-Expire-Date: 0
-%commit
-KEYSPEC
-  local sfpr; sfpr="$(GNUPGHOME="$Ge" gpg --list-keys --with-colons timecrate-demo-sign | awk -F: '/^fpr/{print $10; exit}')"
+  local Kd="$t/keys"; mkdir -p "$Kd"; chmod 700 "$Kd"
+  # Ephemeral Full-PQE keypairs: ML-KEM-1024 encryption + standalone SLH-DSA-SHA2-256f signing
+  # (+ optional Classic McEliece dual-KEM when installed)
+  python3 "$PQ_HELPER" keygen --alg ML-KEM-1024 --secret "$Kd/pq-secret.pem" --public "$Kd/pq-public.pem" >/dev/null
+  python3 "$PQ_HELPER" keygen --alg "$PQ_SIGN_ALG" --secret "$Kd/pq-sign-secret.pem" --public "$Kd/pq-sign-public.pem" >/dev/null
+  python3 "$PQ_HELPER" keygen --alg "$PQ_SIGN_ALG" --secret "$Kd/rogue-sign-secret.pem" --public "$Kd/rogue-sign-public.pem" >/dev/null
+  local sfpr; sfpr="$(python3 "$PQ_HELPER" fpr --alg "$PQ_SIGN_ALG" --public "$Kd/pq-sign-public.pem")"
+  local -a mc_wrap=() mc_unwrap=()
+  local mc_note=""
+  if pq_mceliece_supported; then
+    python3 "$PQ_HELPER" keygen --alg "$MCELIECE_ALG" --secret "$Kd/mc-secret.pem" --public "$Kd/mc-public.pem" >/dev/null
+    mc_wrap=(--mceliece-pub "$Kd/mc-public.pem")
+    mc_unwrap=(--mceliece-secret "$Kd/mc-secret.pem")
+    mc_note=" + $MCELIECE_ALG"
+  fi
   # fixture with the fidelity-sensitive bits
   local fx="$t/fx"; mkdir -p "$fx/sub"; echo hello > "$fx/a"; ln -s a "$fx/link"; ln "$fx/a" "$fx/hard"
   truncate -s 2M "$fx/sparse"; chmod 4711 "$fx/sub"; setfacl -m u:root:r "$fx/a" 2>/dev/null || true
   tar --numeric-owner --acls --xattrs --sparse -p -cf - -C "$t" fx \
     | zstd -T0 "--long=$ZSTD_LONG" -19 \
-    | GNUPGHOME="$Ge" gpg --batch --yes --trust-model always --cipher-algo AES256 --compress-algo none \
-        --sign -u "$sfpr" -e -r "$fpr" -o "$t/kit.gpg"
-  # RECOVERY SIMULATION: escrow decrypt-secret + signing-PUBLIC, import into a SEPARATE fresh
-  # keyring, decrypt+verify THERE (what a wiped-OS restore does — this shape caught the ECC
-  # export/import failure, and now also catches a broken authenticity chain).
-  GNUPGHOME="$Ge" gpg --batch --armor --export-secret-keys "$fpr" > "$t/escrow.asc"
-  GNUPGHOME="$Ge" gpg --batch --armor --export "$sfpr" > "$t/signing-pub.asc"
-  GNUPGHOME="$Gd" gpg --batch --import "$t/escrow.asc" 2>/dev/null
-  GNUPGHOME="$Gd" gpg --batch --import "$t/signing-pub.asc" 2>/dev/null
-  local outd="$t/out"; mkdir -p "$outd"
-  GNUPGHOME="$Gd" gpg --batch --no-tty --status-file "$t/st" -o "$t/kit.tar.zst" -d "$t/kit.gpg" 2>/dev/null
+    | python3 "$PQ_HELPER" wrap --format pq3 --payload tar.zst --input - --output "$t/kit.tar.zst.pq" \
+        --ml-kem-pub "$Kd/pq-public.pem" "${mc_wrap[@]}" \
+        --sig-secret "$Kd/pq-sign-secret.pem" --sig-public "$Kd/pq-sign-public.pem"
+  # RECOVERY SIMULATION using ONLY the compact 172B seed-only ML-KEM escrow secret + SLH-DSA public key
   local ok=1
-  grep -q "^\[GNUPG:\] VALIDSIG $sfpr" "$t/st" || { echo "FAIL: signed kit did not yield VALIDSIG from the signing key in the recovery keyring"; ok=0; }
-  zstd -dc "--long=$ZSTD_LONG" < "$t/kit.tar.zst" | tar --numeric-owner --acls --xattrs -xpf - -C "$outd"
-  [ -s "$outd/fx/a" ] || { echo "FAIL: recovery keyring produced NOTHING (decrypt broken!)"; ok=0; }
-  diff -r "$fx" "$outd/fx" >/dev/null 2>&1 || { echo "FAIL: content diff"; ok=0; }
-  [ -L "$outd/fx/link" ] || { echo "FAIL: symlink not preserved"; ok=0; }
-  [ "$(stat -c %i "$outd/fx/a" 2>/dev/null)" = "$(stat -c %i "$outd/fx/hard" 2>/dev/null)" ] || { echo "FAIL: hardlink not preserved"; ok=0; }
-  [ "$(stat -c %a "$outd/fx/sub" 2>/dev/null)" = 4711 ] || { echo "FAIL: setuid bit not preserved"; ok=0; }
-  # FORGERY: a kit encrypted to the right recipient but UNSIGNED (what a Dropbox-write attacker
-  # can produce — they never have the signing secret) must yield no VALIDSIG
-  echo forged > "$t/forge"; tar -cf - -C "$t" forge | zstd -T0 "--long=$ZSTD_LONG" \
-    | GNUPGHOME="$Ge" gpg --batch --yes --trust-model always --cipher-algo AES256 --compress-algo none \
-        -e -r "$fpr" -o "$t/forged.gpg"
-  GNUPGHOME="$Gd" gpg --batch --no-tty --yes --status-file "$t/st2" -o /dev/null -d "$t/forged.gpg" 2>/dev/null
-  ! grep -q '^\[GNUPG:\] VALIDSIG ' "$t/st2" || { echo "FAIL: forged (unsigned) kit produced a VALIDSIG?!"; ok=0; }
-  # HARDEN SURVIVAL: delete the ENCRYPTION secret (what harden does), then sign+encrypt again —
-  # the standalone signing key must still work (a subkey would have died here)
-  GNUPGHOME="$Ge" gpg --batch --yes --delete-secret-keys "$fpr" 2>/dev/null
-  if ! printf x | GNUPGHOME="$Ge" gpg --batch --yes --trust-model always --cipher-algo AES256 --compress-algo none \
-        --sign -u "$sfpr" -e -r "$fpr" -o /dev/null 2>/dev/null; then
-    echo "FAIL: signing broke after harden-style deletion of the encryption secret"; ok=0
+  python3 "$PQ_HELPER" seed-export --secret "$Kd/pq-secret.pem" --output "$Kd/pq-seed.pem" 2>/dev/null \
+    || cp "$Kd/pq-secret.pem" "$Kd/pq-seed.pem"
+  local outd="$t/out"; mkdir -p "$outd"
+  python3 "$PQ_HELPER" unwrap --require-sig --input "$t/kit.tar.zst.pq" --output "$t/kit.tar.zst" \
+    --ml-kem-secret "$Kd/pq-seed.pem" "${mc_unwrap[@]}" \
+    --sig-public "$Kd/pq-sign-public.pem" --expect-sig-fpr "$sfpr" \
+    || { echo "FAIL: PQ3 unwrap/verify via escrowed seed failed"; ok=0; }
+  if [ "$ok" = 1 ]; then
+    zstd -dc "--long=$ZSTD_LONG" < "$t/kit.tar.zst" | tar --numeric-owner --acls --xattrs -xpf - -C "$outd"
+    [ -s "$outd/fx/a" ] || { echo "FAIL: recovery produced NOTHING (decrypt broken!)"; ok=0; }
+    diff -r "$fx" "$outd/fx" >/dev/null 2>&1 || { echo "FAIL: content diff"; ok=0; }
+    [ -L "$outd/fx/link" ] || { echo "FAIL: symlink not preserved"; ok=0; }
+    [ "$(stat -c %i "$outd/fx/a" 2>/dev/null)" = "$(stat -c %i "$outd/fx/hard" 2>/dev/null)" ] || { echo "FAIL: hardlink not preserved"; ok=0; }
+    [ "$(stat -c %a "$outd/fx/sub" 2>/dev/null)" = 4711 ] || { echo "FAIL: setuid bit not preserved"; ok=0; }
   fi
-  # PQ2 envelope self-test (ML-KEM-1024 + SLH-DSA-SHA2-256f + optional Classic McEliece + AEAD)
-  local pqnote=""
-  if [ -n "$PQ_HELPER" ] && pq_supported; then
-    if python3 "$PQ_HELPER" selftest >/dev/null 2>&1; then
-      pqnote=", PQ2 envelope (ML-KEM-1024 + AEAD + SLH-DSA + tamper/truncation rejected) verified"
-    else
-      echo "FAIL: PQ2 envelope selftest failed"; ok=0
-    fi
+  # FORGERY: a kit encrypted to the right public key but signed by a rogue key must be rejected
+  echo forged > "$t/forge"
+  tar -cf - -C "$t" forge | zstd -T0 "--long=$ZSTD_LONG" \
+    | python3 "$PQ_HELPER" wrap --format pq3 --payload tar.zst --input - --output "$t/forged.tar.zst.pq" \
+        --ml-kem-pub "$Kd/pq-public.pem" "${mc_wrap[@]}" \
+        --sig-secret "$Kd/rogue-sign-secret.pem" --sig-public "$Kd/rogue-sign-public.pem"
+  if python3 "$PQ_HELPER" unwrap --require-sig --input "$t/forged.tar.zst.pq" --output /dev/null \
+       --ml-kem-secret "$Kd/pq-secret.pem" "${mc_unwrap[@]}" \
+       --sig-public "$Kd/pq-sign-public.pem" --expect-sig-fpr "$sfpr" >/dev/null 2>&1; then
+    echo "FAIL: forged kit signed by rogue key was NOT rejected?!"; ok=0
   fi
-  [ $ok = 1 ] && { log "DEMO PASS — signed round-trip via escrow keyring (VALIDSIG), forged-unsigned kit rejected, signing survives harden, fidelity preserved (content/symlink/hardlink/setuid)${pqnote}."; return 0; }
+  # HARDEN SURVIVAL: delete the decryption secret(s), then encrypt + sign again with public KEM + SLH-DSA secret
+  rm -f "$Kd/pq-secret.pem" "$Kd/mc-secret.pem"
+  if ! printf x | python3 "$PQ_HELPER" wrap --format pq3 --payload tar.zst --input - --output /dev/null \
+        --ml-kem-pub "$Kd/pq-public.pem" "${mc_wrap[@]}" \
+        --sig-secret "$Kd/pq-sign-secret.pem" --sig-public "$Kd/pq-sign-public.pem" >/dev/null 2>&1; then
+    echo "FAIL: PQ3 signing/encryption broke after harden-style deletion of decryption secret"; ok=0
+  fi
+  # Full PQ3 + PQ2-compat helper selftest (AEAD + AAD + tamper + truncation + non-PQ key rejection)
+  if ! python3 "$PQ_HELPER" selftest >/dev/null 2>&1; then
+    echo "FAIL: PQ3 envelope selftest failed"; ok=0
+  fi
+  [ $ok = 1 ] && { log "DEMO PASS — Full PQE (TIMECRATE-PQ3: ML-KEM-1024${mc_note} + AES-256-GCM + $PQ_SIGN_ALG) round-trip via escrowed seed, forged kit rejected, signing survives harden, fidelity preserved (content/symlink/hardlink/setuid)."; return 0; }
   die "DEMO FAILED"
 }
 
@@ -2369,7 +2518,7 @@ cmd_local(){
         found=$((found+1))
         sz="$(du -h "$f" 2>/dev/null | cut -f1)"
         printf '  %-8s %s\n' "$sz" "$(basename "$f")"
-      done < <(find "$STAGING_ROOT" -maxdepth 1 \( -name "${PREFIX}-*.tar.zst.gpg" -o -name "${LEGACY_PREFIX}-*.tar.zst.gpg" \) 2>/dev/null | kit_sort)
+      done < <(find "$STAGING_ROOT" -maxdepth 1 \( -name "${PREFIX}-*.tar.zst.pq" -o -name "${PREFIX}-*.tar.zst.gpg" -o -name "${LEGACY_PREFIX}-*.tar.zst.gpg" \) 2>/dev/null | kit_sort)
       [ "$found" -gt 0 ] || log "no stranded local kits in $STAGING_ROOT"
       ;;
     prune)
@@ -2382,7 +2531,7 @@ cmd_local(){
       esac; done
       ensure_staging
       local -a lkits=()
-      mapfile -t lkits < <(find "$STAGING_ROOT" -maxdepth 1 \( -name "${PREFIX}-*.tar.zst.gpg" -o -name "${LEGACY_PREFIX}-*.tar.zst.gpg" \) 2>/dev/null | kit_sort)
+      mapfile -t lkits < <(find "$STAGING_ROOT" -maxdepth 1 \( -name "${PREFIX}-*.tar.zst.pq" -o -name "${PREFIX}-*.tar.zst.gpg" -o -name "${LEGACY_PREFIX}-*.tar.zst.gpg" \) 2>/dev/null | kit_sort)
       if [ "${#lkits[@]}" -eq 0 ]; then
         log "no stranded local kits in $STAGING_ROOT"
         write_status
@@ -2418,7 +2567,7 @@ cmd_local(){
         case "$ans" in y|Y|yes|YES) ;; *) die "unchanged";; esac
       fi
       for kf in "${safe[@]}"; do
-        local base="${kf%.tar.zst.gpg}"
+        local base; base="$(kit_strip_ext "$kf")"
         rm -f -- "$kf" "$kf.sha256" "$base.meta.json"
         log "pruned stranded local kit: $(basename "$kf")"
       done
@@ -2456,15 +2605,15 @@ cmd_status(){
   local live_fpr live_pq live_pqsig live_mc live_esc_st="none" live_esc_ok="false" live_spinned="false"
   live_fpr="$(user_line "$RECIPIENTS_FILE" || true)"
   live_pq="$(pq_fpr || true)"; live_pqsig="$(pq_sign_fpr || true)"; live_mc="$(mceliece_fpr || true)"
-  read_escrow
-  live_esc_st="$ESC_STATE"
-  if [ "$ESC_STATE" = confirmed ]; then
-    if [ -n "$live_fpr" ] && [ "$ESC_FPR" != "$live_fpr" ]; then live_esc_st=stale
-    elif [ -n "$ESC_PQ_FPR" ] && [ -n "$live_pq" ] && [ "$ESC_PQ_FPR" != "$live_pq" ]; then live_esc_st=stale
-    elif [ -n "$ESC_MC_FPR" ] && [ -n "$live_mc" ] && [ "$ESC_MC_FPR" != "$live_mc" ]; then live_esc_st=stale
-    else live_esc_ok=true; fi
-  fi
-  read_signer_pin && [ -n "$PIN_GPG" ] && live_spinned=true
+  escrow_eval_state "$live_fpr" "$live_pq" "$live_mc" "$live_pqsig"
+  live_esc_st="$ESC_EVAL"; live_esc_ok="$ESC_OK"
+  signer_is_pinned && live_spinned=true
+  local live_cipher="AES-256-GCM (AES-NI)" live_keytype="ML-KEM-1024" live_keyfpr="$live_pq"
+  case "$CRYPTO" in
+    pq)          live_cipher="AES-256-GCM (AES-NI)"; live_keytype="ML-KEM-1024"; live_keyfpr="$live_pq" ;;
+    pq-mceliece) live_cipher="AES-256-GCM (AES-NI)"; live_keytype="ML-KEM-1024 + McEliece"; live_keyfpr="$live_pq" ;;
+    *)           live_cipher="AES-256 (AES-NI)"; live_keytype="RSA-4096"; live_keyfpr="$live_fpr" ;;
+  esac
   local hist last_bline live_fail="" live_fail_at=""
   hist="$(user_cat "$STATE_DIR/log" || true)"
   last_bline="$(printf '%s\n' "$hist" | grep -E ' (ok|fail) ' | tail -1 || true)"
@@ -2476,6 +2625,7 @@ cmd_status(){
   KITS="$kits" CBYTES="$cbytes" ABOUT="$about" NEXTDRILL="$nextdrill" DRILLRES="$drillres" \
   PAUSED="$(pause_active || true)" STORED="$stored" PINNED="$TC_USER_PINNED" \
   LIVE_REMOTE="$REMOTE" LIVE_REMOTE2="$REMOTE2" LIVE_CRYPTO="$CRYPTO" \
+  LIVE_CIPHER="$live_cipher" LIVE_KEYTYPE="$live_keytype" LIVE_KEYFPR="$live_keyfpr" LIVE_GPGFPR="$live_fpr" \
   LIVE_PQ="$live_pq" LIVE_PQSIG="$live_pqsig" LIVE_MC="$live_mc" \
   LIVE_ESC_OK="$live_esc_ok" LIVE_ESC_ST="$live_esc_st" LIVE_SPINNED="$live_spinned" \
   LIVE_FAIL="$live_fail" LIVE_FAIL_AT="$live_fail_at" \
@@ -2489,7 +2639,11 @@ except Exception: pass
 if not isinstance(d, dict): d={}
 d["user_pinned"]=os.environ.get("PINNED")=="1"
 d["remote"]=os.environ.get("LIVE_REMOTE",""); d["remote2"]=os.environ.get("LIVE_REMOTE2","")
-d["crypto"]=os.environ.get("LIVE_CRYPTO","classic")
+d["crypto"]=os.environ.get("LIVE_CRYPTO","pq")
+d["cipher"]=os.environ.get("LIVE_CIPHER","AES-256-GCM (AES-NI)")
+d["keytype"]=os.environ.get("LIVE_KEYTYPE","ML-KEM-1024")
+d["key_fpr"]=os.environ.get("LIVE_KEYFPR","")
+d["gpg_fpr"]=os.environ.get("LIVE_GPGFPR","")
 d["pq_fpr"]=os.environ.get("LIVE_PQ","")
 d["pq_sig_fpr"]=os.environ.get("LIVE_PQSIG","")
 d["mceliece_fpr"]=os.environ.get("LIVE_MC","")
@@ -2531,20 +2685,25 @@ row("cloud size", hb(d.get("cloud_bytes","")))
 row("remote quota", (hb(d.get("remote_quota_used","")) + " of " + hb(d.get("remote_quota_total","")))
                     if d.get("remote_quota_total") else "not reported by this backend")
 row("local kits", d.get("local_kits","?"))
-c = d.get("crypto", "classic")
-if c == "hybrid-mceliece":
-    enc = "PQ2 hybrid (ML-KEM-1024 + Classic McEliece + AES-256-GCM" + (" + SLH-DSA)" if d.get("pq_sig_fpr") else ")")
+c = d.get("crypto", "pq")
+if c == "pq-mceliece":
+    enc = "Full PQE Dual-KEM (PQ3: ML-KEM-1024 + Classic McEliece + AES-256-GCM + SLH-DSA)"
+elif c == "pq":
+    enc = "Full PQE (PQ3: ML-KEM-1024 + AES-256-GCM + SLH-DSA)"
+elif c == "hybrid-mceliece":
+    enc = "PQ2 hybrid [legacy] (ML-KEM-1024 + Classic McEliece + AES-256-GCM" + (" + SLH-DSA)" if d.get("pq_sig_fpr") else ")")
 elif c == "hybrid":
-    enc = "PQ2 hybrid (ML-KEM-1024 + AES-256-GCM" + (" + SLH-DSA)" if d.get("pq_sig_fpr") else ")")
+    enc = "PQ2 hybrid [legacy] (ML-KEM-1024 + AES-256-GCM" + (" + SLH-DSA)" if d.get("pq_sig_fpr") else ")")
 elif c == "hybrid-pq1":
     enc = "PQ1 legacy hybrid (ML-KEM-1024 + GPG AES-256)"
 else:
-    enc = "classic (RSA-4096 + AES-256)"
+    enc = "classic [legacy] (RSA-4096 + AES-256)"
 row("encryption", enc)
-row("cipher", d.get("cipher","")); row("key", d.get("keytype","")+"  "+d.get("key_fpr","")[:16])
+row("cipher", d.get("cipher",""))
 if d.get("pq_fpr"): row("pq key", "ML-KEM-1024  " + d["pq_fpr"][:16])
 if d.get("pq_sig_fpr"): row("pq signing", "SLH-DSA-256f " + d["pq_sig_fpr"][:16])
 if d.get("mceliece_fpr"): row("mceliece", "McEliece     " + d["mceliece_fpr"][:16])
+if d.get("gpg_fpr"): row("legacy gpg", "RSA-4096     " + d["gpg_fpr"][:16])
 esc_map = {"confirmed": "confirmed", "stale": "STALE (key changed — re-escrow & confirm)", "unknown": "confirmed (pre-1.7.0 — re-confirm)", "none": "NOT confirmed"}
 row("escrow", esc_map.get(d.get("escrow_state","none"), "NOT confirmed"))
 row("drill last", d.get("drill_last","(never)")); row("drill next", d.get("drill_next",""))
@@ -2617,7 +2776,7 @@ cmd_schedule(){
 
 # Where every setting actually came from. The one command to run when the tool and the operator
 # disagree about what is configured — the split-brain this replaced was invisible without it.
-CONFIG_KEYS="TC_USER REMOTE REMOTE2 CRYPTO DRIVE_REMOTE DRIVE_CONF INCLUDE_FILE EXCLUDE_FILE CONF_DIR STATE_DIR STAGING_ROOT RCLONE_CONF KEEP KEEP_MONTHLY KEEP_YEARLY MIN_MB MAX_MB ZSTD_LEVEL ZSTD_LONG EXCLUDE_CACHES DRILL_SWEEP SIGNER_PIN GIT_WATCH ESCROW_SSH ESCROW_KEY_CMD PQ_ESCROW_KEY_CMD MCELIECE_ESCROW_KEY_CMD ALERT_CMD TIMESHIFT_GUARD LOCKFILE"
+CONFIG_KEYS="TC_USER REMOTE REMOTE2 CRYPTO DRIVE_REMOTE DRIVE_CONF INCLUDE_FILE EXCLUDE_FILE CONF_DIR STATE_DIR STAGING_ROOT RCLONE_CONF KEEP KEEP_MONTHLY KEEP_YEARLY MIN_MB MAX_MB ZSTD_LEVEL ZSTD_LONG EXCLUDE_CACHES DRILL_SWEEP SIGNER_PIN GIT_WATCH ESCROW_SSH ESCROW_SSH_PQ_PATH ESCROW_SSH_MCELIECE_PATH ESCROW_KEY_CMD PQ_ESCROW_KEY_CMD MCELIECE_ESCROW_KEY_CMD ALERT_CMD TIMESHIFT_GUARD LOCKFILE"
 # Pin the account in the system config. Until it is, the nightly timer has nobody to act for: it
 # falls back to root, finds no keys in root's home, and fails where only the journal sees it.
 config_set_user(){
@@ -2637,11 +2796,11 @@ config_pin_signer(){
   local gfpr pfpr
   gfpr="$(user_line "$SIGNING_FILE" || true)"
   pfpr="$(pq_sign_fpr || true)"
-  [ -n "$gfpr" ] || die "no signing key fingerprint at $SIGNING_FILE — run '$SELF init' or '$SELF import-key --signing-pub <file>' first"
+  [ -n "$pfpr" ] || [ -n "$gfpr" ] || die "no signing key found ($PQ_SIGN_PUBLIC or $SIGNING_FILE) — run '$SELF init' or '$SELF pq import pq-sign-public.pem' first"
   write_signer_pin || die "could not write root-owned signer pin $SIGNER_PIN"
   log "pinned root-owned signer at $SIGNER_PIN:"
-  log "  GPG signing key: $gfpr"
   [ -z "$pfpr" ] || log "  PQ signing key:  $pfpr ($PQ_SIGN_ALG)"
+  [ -z "$gfpr" ] || log "  GPG signing key: $gfpr (legacy)"
 }
 cmd_config(){
   case "${1:-}" in
@@ -2700,41 +2859,42 @@ cmd_config(){
 }
 
 cmd_help(){ cat <<EOF
-timecrate $VERSION — lean encrypted off-site disaster-recovery backup
+timecrate $VERSION — lean post-quantum encrypted off-site disaster-recovery backup
 
-       $SELF init [--new-identity]   generate keypairs (RSA-4096 + ML-KEM-1024 + SLH-DSA) for a NEW
-                             machine (run once; NOT sudo -- the keyring belongs to the configured
-                             user, not root. Refuses when the remote already holds backups)
+       $SELF init [--new-identity] [--mceliece] [--classic]
+                             generate full-PQE keypairs (ML-KEM-1024 + SLH-DSA-SHA2-256f, optional
+                             Classic McEliece) for a NEW machine (run once; NOT sudo. Refuses when
+                             the remote already holds backups; --classic also creates legacy GPG keys)
   sudo $SELF harden [--offbox-verified]
-                             delete on-box decryption secrets (GPG + PQ + escrow sheets; keeps
-                             signing secrets so backups stay signed)
+                             delete on-box decryption secrets (PQ + McEliece + legacy GPG + escrow
+                             sheets; keeps signing secrets so backups stay signed)
   sudo $SELF backup [--dry-run|--no-upload|--keep-staging|--force]
-                             build → compress (zstd -T0 --long) → encrypt (gpg + PQ2 AEAD) → remote
+                             build → compress (zstd -T0 --long) → encrypt (PQ3 AEAD + SLH-DSA) → remote
                              (--dry-run prints top contributors in MiB; --force overrides pause/rails)
        $SELF list [--long]   list kits on the remote (--long adds bytes and modtime as
                              tab-separated columns; pipe through 'numfmt --to=iec --field=1')
   sudo $SELF local [list|prune [--yes] [--force]]
                              list or safely prune stranded local kits in staging
   sudo $SELF restore <ts> [--to-root] [--force] [--yes] | restore --local <file>
-                             fetch → decrypt → VERIFY SIGNATURES → extract (staging by default;
+                             fetch → VERIFY SIGNATURES → decrypt → extract (staging by default;
                              --to-root requires root-owned signer pin + RESTORE confirmation;
                              --force = deliberately restore an older kit or bypass size check)
        $SELF verify <file> | --remote [<ts>] | --all
-                             decrypt + signature + integrity check. <file> is a local kit;
+                             signature + decrypt + integrity check. <file> is a local kit;
                              --remote fetches one from the remote (newest unless <ts> is given)
                              and --all does every kit there, reporting how many of how many
        $SELF status [--json] show live status (used by the GUI; no root needed)
        $SELF config          show every effective setting and which file it came from
        $SELF config get <NAME>   print one effective setting
   sudo $SELF config set-user <login>   pin whose account the scheduled backup acts for
-  sudo $SELF config pin-signer         pin GPG + PQ signing fingerprints in root-owned $SIGNER_PIN
+  sudo $SELF config pin-signer         pin PQ (and legacy GPG) signing fingerprints in $SIGNER_PIN
        $SELF schedule        show timers;  sudo $SELF schedule <backup|drill|capstone> <on|off> [--at <cal>]
        $SELF pause [<dur>|off]  skip scheduled backups for a while (90m, 24h, 3d; max 30d).
                              Always expires, only stops backup — the drill keeps running
-       $SELF demo            self-test the crypto (GPG + PQ2) + fidelity pipeline (no root)
+       $SELF demo            self-test the Full-PQE (PQ3) crypto + fidelity pipeline (no root)
        $SELF break-glass <file> [target]   raw tool-independent recovery (BREAK-GLASS.md)
        $SELF escrow-doc [--format txt|pdf] [outfile]  write a printable recovery sheet (+QR)
-       $SELF recovery-drill [--sweep N|--all] [--pq-key <file>] [key] [ts]
+       $SELF recovery-drill [--sweep N|--all] [--pq-key <file>] [--mceliece-key <file>] [key] [ts]
                              PROVE escrowed key(s) alone decrypt & authenticate real backups
   sudo $SELF escrow-confirm  mark keys as safely escrowed and pin root-owned signer
 
@@ -2758,15 +2918,15 @@ Remote — where the backups go (none of these need root):
 
 Keys & Post-Quantum — recovering a machine starts here (none of these need root):
        $SELF keys [--json]   key fingerprints, secret presence, PQ posture and escrow state
-       $SELF import-key <file|-> [--signing-pub <file>] [--pq-key <file>] [--pq-signing-pub <file>] [--replace] [--yes] [--dry-run]
-                             import escrowed decryption secret(s) and signing public key(s)
-       $SELF verify-key [--deep]   can THIS box read the newest backup? (works on classic, PQ1 & PQ2)
-       $SELF export-key [--out <file>]   re-escrow the GPG secret key safely
        $SELF pq init [--mceliece] [--signing]   generate ML-KEM-1024 + SLH-DSA (and optional Classic McEliece) keys
        $SELF pq import <file> [--replace]       install ML-KEM secret, McEliece secret, or SLH-DSA public key
-       $SELF pq export [--mceliece] [--out <file>]   re-escrow a PQ secret key safely
-       $SELF pq enable [hybrid|hybrid-mceliece|classic]   switch kit encryption posture
+       $SELF pq export [--mceliece] [--seed-only] [--out <file>]   re-escrow a PQ secret key safely
+       $SELF pq enable [pq|pq-mceliece]         switch kit encryption posture (default: pq)
        $SELF pq status [--json]                 show PQ capabilities, keys, fingerprints and posture
+       $SELF import-key [<file|->] [--signing-pub <file>] [--pq-key <file>] [--mceliece-key <file>] [--pq-signing-pub <file>] [--replace] [--yes] [--dry-run]
+                             import escrowed decryption secret(s) and signing public key(s)
+       $SELF verify-key [--deep]   can THIS box read the newest backup? (works on PQ3, PQ2, PQ1 & classic)
+       $SELF export-key [--out <file>]   re-escrow a legacy GPG secret key safely
 
 Configuration, strongest source first:
   environment                               TIMECRATE_REMOTE=… $SELF list
@@ -2774,8 +2934,8 @@ Configuration, strongest source first:
   /etc/timecrate.env                        root-only secrets (0600)
   /etc/timecrate/timecrate.conf             system-wide
 Run '$SELF config' to see what is actually in effect and where it came from.
-Kits written before 3.0.0 are named timemachine-<ts>; they are listed, verified, restored and
-pruned together with timecrate-<ts> kits, as one series.
+Full-PQE kits are named timecrate-<ts>.tar.zst.pq; legacy kits (.tar.zst.gpg and pre-3.0
+timemachine-<ts>.tar.zst.gpg) are listed, verified, restored and pruned in the same series.
 EOF
 }
 
@@ -2786,7 +2946,7 @@ cmd_break_glass(){
     *) if [ -z "$kit" ]; then kit="$a"; else target="$a"; fi;;
   esac; done
   target="${target:-./restore}"
-  [ -n "$kit" ] && [ -f "$kit" ] || die "usage: $SELF break-glass <file.tar.zst.gpg> [target-dir]"
+  [ -n "$kit" ] && [ -f "$kit" ] || die "usage: $SELF break-glass <file.tar.zst.pq|file.tar.zst.gpg> [target-dir]"
   mkdir -p "$target"
   # Extracting a kit with -C / overwrites the running system. That is `restore --to-root`'s job,
   # and it is gated there -- signature verified before a byte is written, and the front-end makes
@@ -2804,7 +2964,19 @@ cmd_break_glass(){
   [ "$real" != "/" ] || die "refusing to extract over / — that is 'restore --to-root', which verifies and asks for confirmation first. Break-glass extracts into a directory for inspection (see BREAK-GLASS.md)."
   target="$real"
   local pqfmt; pqfmt="$(kit_pq_format "$kit")"
-  cat <<EOF
+  if [ "$pqfmt" = pq3 ]; then
+    cat <<EOF
+Tool-independent recovery (Full PQE TIMECRATE-PQ3 — pq-envelope.py + zstd + tar, no GPG required):
+  sha256sum -c '$(basename "$kit").sha256'     # verify download BEFORE unwrapping
+  python3 /usr/libexec/timecrate/pq-envelope.py unwrap --require-sig \\
+    --input '$kit' --output kit.tar.zst \\
+    --ml-kem-secret pq-secret.pem [--mceliece-secret mceliece-secret.pem] \\
+    --sig-public pq-sign-public.pem            # SLH-DSA signature verified BEFORE decrypting
+  zstd -dc --long=$ZSTD_LONG < kit.tar.zst | sudo tar --numeric-owner --acls --xattrs -xpf - -C '$target'
+Running the same steps now (verify-before-extract) →
+EOF
+  else
+    cat <<EOF
 Tool-independent recovery (raw gpg + zstd + tar — no timecrate required):
   sha256sum -c '$(basename "$kit").sha256'     # verify download BEFORE unwrapping
   gpg --status-file st.txt -o kit.tar.zst -d '$kit'
@@ -2813,23 +2985,24 @@ Tool-independent recovery (raw gpg + zstd + tar — no timecrate required):
   zstd -dc --long=$ZSTD_LONG < kit.tar.zst | sudo tar --numeric-owner --acls --xattrs -xpf - -C '$target'
 Running the same steps now (verify-before-extract) →
 EOF
-  if [ "$pqfmt" = pq2 ]; then
-    cat <<EOF
-This kit is PQ2-wrapped (TIMECRATE-PQ2 authenticated streaming envelope). Unwrap it FIRST
+    if [ "$pqfmt" = pq2 ]; then
+      cat <<EOF
+This kit is legacy PQ2-wrapped (TIMECRATE-PQ2 hybrid envelope). Unwrap it FIRST
 with your PQ secret key(s) from the recovery sheet and /usr/libexec/timecrate/pq-envelope.py,
 then run the gpg/zstd/tar steps above on inner.gpg:
   python3 /usr/libexec/timecrate/pq-envelope.py unwrap --input '$kit' --output inner.gpg \\
     --ml-kem-secret pq-secret.pem [--mceliece-secret mceliece-secret.pem] [--sig-public pq-sign-public.pem]
 EOF
-  elif [ "$pqfmt" = pq1 ]; then
-    cat <<EOF
-This kit is PQ-wrapped (TIMECRATE-PQ1 header). Unwrap it FIRST, with the PQ secret key
+    elif [ "$pqfmt" = pq1 ]; then
+      cat <<EOF
+This kit is legacy PQ1-wrapped (TIMECRATE-PQ1 header). Unwrap it FIRST, with the PQ secret key
 from the escrow sheet and openssl 3.5+, then run the steps above on inner.gpg:
   head -n1 '$kit' | cut -d' ' -f4 | base64 -d > kem.ct
   openssl pkeyutl -decap -inkey pq-secret.pem -in kem.ct -secret kem.ss
   od -An -tx1 -v kem.ss | tr -d ' \\n' > kem.pass
   tail -n +2 '$kit' | gpg --batch --pinentry-mode loopback --passphrase-file kem.pass -d -o inner.gpg
 EOF
+    fi
   fi
   # temp INSIDE the target dir (disk-backed) — a 2 GB rescue box's /tmp tmpfs can't hold a kit
   local dec; dec="$(mktemp "$target/.timecrate-dec.XXXXXX")"; TC_TMP="$dec"; trap 'rm -f -- "$TC_TMP"' EXIT
@@ -2909,14 +3082,22 @@ cmd_escrow_doc(){
       *)     out="${out}.pdf";;
     esac
   fi
-  [ -f "$SECRET_ESCROW" ] || die "no secret key at $SECRET_ESCROW — run '$SELF init' first (or it was hardened away)"
-  [ -f "$SIGNING_PUB" ] || die "signing public key missing ($SIGNING_PUB) — run '$SELF init' first (v1.3.0 sheets must carry it)"
-  case "$CRYPTO" in
-    hybrid|hybrid-pq1|hybrid-mceliece)
-      [ -f "$PQ_SECRET" ] || die "kit posture is $CRYPTO but no PQ secret at $PQ_SECRET — this sheet could not open a hybrid kit. Run '$SELF pq init', then re-issue the sheet." ;;
-  esac
-  if [ "$CRYPTO" = hybrid-mceliece ] && [ ! -f "$MCELIECE_SECRET" ]; then
-    die "kit posture is hybrid-mceliece but no Classic McEliece secret at $MCELIECE_SECRET — run '$SELF pq init --mceliece', then re-issue the sheet."
+  if crypto_is_pure_pq; then
+    [ -f "$PQ_SECRET" ] || die "no ML-KEM-1024 secret key at $PQ_SECRET — run '$SELF init' first (or it was hardened away)"
+    [ -f "$PQ_SIGN_PUBLIC" ] || die "PQ signing public key missing ($PQ_SIGN_PUBLIC) — run '$SELF pq init --signing' first"
+    if [ "$CRYPTO" = pq-mceliece ] && [ ! -f "$MCELIECE_SECRET" ]; then
+      die "kit posture is pq-mceliece but no Classic McEliece secret at $MCELIECE_SECRET — run '$SELF pq init --mceliece', then re-issue the sheet."
+    fi
+  else
+    [ -f "$SECRET_ESCROW" ] || die "no secret key at $SECRET_ESCROW — run '$SELF init --classic' first (or it was hardened away)"
+    [ -f "$SIGNING_PUB" ] || die "signing public key missing ($SIGNING_PUB) — run '$SELF init --classic' first"
+    case "$CRYPTO" in
+      hybrid|hybrid-pq1|hybrid-mceliece)
+        [ -f "$PQ_SECRET" ] || die "kit posture is $CRYPTO but no PQ secret at $PQ_SECRET — this sheet could not open a hybrid kit. Run '$SELF pq init', then re-issue the sheet." ;;
+    esac
+    if [ "$CRYPTO" = hybrid-mceliece ] && [ ! -f "$MCELIECE_SECRET" ]; then
+      die "kit posture is hybrid-mceliece but no Classic McEliece secret at $MCELIECE_SECRET — run '$SELF pq init --mceliece', then re-issue the sheet."
+    fi
   fi
   # the sheet CONTAINS the secret key(s) — writing it anywhere the backup includes would ship
   # the key inside the very kit it decrypts. CONF_DIR and STAGING_ROOT are excluded by derivation.
@@ -2934,61 +3115,68 @@ cmd_escrow_doc(){
         done < <(build_include)
       fi ;;
   esac
-  local fpr; fpr="$(head -1 "$RECIPIENTS_FILE")"
+  local fpr=""; [ -f "$RECIPIENTS_FILE" ] && fpr="$(head -1 "$RECIPIENTS_FILE" 2>/dev/null || true)"
+  local pq_seed=""
+  if [ -f "$PQ_SECRET" ] && [ -n "$PQ_HELPER" ] && have python3; then
+    pq_seed="$(python3 "$PQ_HELPER" seed-export --secret "$PQ_SECRET" 2>/dev/null || true)"
+  fi
   local sheet; sheet="$(mktemp)"; chmod 600 "$sheet"
   TC_TMP="$sheet"; trap 'rm -f -- "$TC_TMP"' EXIT
   umask 077
   {
     echo "============ TIMECRATE — KEY ESCROW  (PRINT THIS, STORE OFFLINE) ============"
     echo "Host: $(hostname)    Generated: $(date -Is)    Posture: $CRYPTO"
-    echo "GPG Encryption Fingerprint: $fpr"
-    [ -f "$SIGNING_FILE" ] && echo "GPG Signing Fingerprint:    $(head -1 "$SIGNING_FILE" 2>/dev/null || echo '?')"
     [ -f "$PQ_SECRET" ] && echo "ML-KEM-1024 Fingerprint:    $(pq_fpr)"
     [ -f "$PQ_SIGN_PUBLIC" ] && echo "SLH-DSA Sign Fingerprint:   $(pq_sign_fpr)"
     [ -f "$MCELIECE_SECRET" ] && echo "Classic McEliece Fpr:       $(mceliece_fpr)"
+    [ -n "$fpr" ] && echo "Legacy GPG Encryption Fpr:  $fpr"
+    [ -f "$SIGNING_FILE" ] && echo "Legacy GPG Signing Fpr:     $(head -1 "$SIGNING_FILE" 2>/dev/null || echo '?')"
     echo
     echo "This page decrypts EVERY Timecrate backup. It is NOT stored in the backups."
     echo "Without it, recovery after an OS wipe is IMPOSSIBLE. Keep it in a safe / password"
     echo "manager, separate from the cloud account that holds the backups."
     echo
-    echo "--- RECOVER on any machine ---"
+    echo "--- RECOVER Full-PQE kits (TIMECRATE-PQ3, .tar.zst.pq — zero GPG required) ---"
     echo "  0. Verify the downloaded kit BEFORE unwrapping:"
-    echo "     sha256sum -c timecrate-<ts>.tar.zst.gpg.sha256"
-    if [ -f "$PQ_SECRET" ]; then
-      echo "  1. If line 1 starts with TIMECRATE-PQ2 (current hybrid format), unwrap FIRST:"
-      echo "     python3 /usr/libexec/timecrate/pq-envelope.py unwrap --input KIT --output inner.gpg \\"
-      echo "       --ml-kem-secret pq-secret.pem$([ -f "$MCELIECE_SECRET" ] && echo ' --mceliece-secret mceliece-secret.pem')$([ -f "$PQ_SIGN_PUBLIC" ] && echo ' --sig-public pq-sign-public.pem')"
-      echo "     If line 1 starts with TIMECRATE-PQ1 (legacy hybrid format), unwrap with openssl 3.5+:"
-      echo "       head -n1 KIT | cut -d' ' -f4 | base64 -d > kem.ct"
-      echo "       openssl pkeyutl -decap -inkey pq-secret.pem -in kem.ct -secret kem.ss"
-      echo "       od -An -tx1 -v kem.ss | tr -d ' \\n' > kem.pass"
-      echo "       tail -n +2 KIT | gpg --batch --pinentry-mode loopback --passphrase-file kem.pass -d -o inner.gpg"
-      echo "     Then run steps 2-4 below on inner.gpg (for classic kits, run them directly on KIT)."
-    fi
-    echo "  2. Import GPG decryption secret + GPG signing PUBLIC key:"
-    echo "     gpg --import <the secret key below>"
-    echo "     gpg --import <the signing PUBLIC key below>"
-    echo "  3. Decrypt and verify signature BEFORE extracting:"
-    echo "     gpg --status-file st.txt -o kit.tar.zst -d inner.gpg"
-    echo "     grep VALIDSIG st.txt   # MUST list the GPG signing fingerprint printed above —"
-    echo "                            # NO VALIDSIG means the kit is forged/tampered: STOP."
-    echo "  4. Extract:"
+    echo "     sha256sum -c timecrate-<ts>.tar.zst.pq.sha256"
+    echo "  1. Verify SLH-DSA signature and decrypt directly to kit.tar.zst:"
+    echo "     python3 /usr/libexec/timecrate/pq-envelope.py unwrap --require-sig \\"
+    echo "       --input timecrate-<ts>.tar.zst.pq --output kit.tar.zst \\"
+    echo "       --ml-kem-secret pq-secret.pem$([ -f "$MCELIECE_SECRET" ] && echo ' --mceliece-secret mceliece-secret.pem') \\"
+    echo "       --sig-public pq-sign-public.pem"
+    echo "     (Either the compact seed-only PEM OR the full ML-KEM-1024 PEM below works as pq-secret.pem.)"
+    echo "  2. Extract:"
     echo "     sudo mkdir -p /restore"
     echo "     zstd -dc --long=$ZSTD_LONG < kit.tar.zst \\"
     echo "       | sudo tar --numeric-owner --acls --xattrs -xpf - -C /restore"
-    echo "  (kits made before 3.0.0 are named timemachine-<ts>; the steps are the same)"
-    echo "  (full steps: RESTORE.md and BREAK-GLASS.md, https://github.com/spencernorton/timecrate)"
-    echo
-    echo "--- GPG SECRET KEY (ASCII-armored, decryption) ---"
-    cat "$SECRET_ESCROW"
-    if [ -f "$SIGNING_PUB" ]; then
+    if [ -f "$SECRET_ESCROW" ]; then
       echo
-      echo "--- SIGNING PUBLIC KEY (authentication; fpr: $(cat "$SIGNING_FILE" 2>/dev/null || echo '?')) ---"
-      cat "$SIGNING_PUB"
+      echo "--- RECOVER Legacy pre-3.5 kits (TIMECRATE-PQ2 / PQ1 / classic, .tar.zst.gpg) ---"
+      if [ -f "$PQ_SECRET" ]; then
+        echo "  1a. If line 1 starts with TIMECRATE-PQ2, unwrap to inner.gpg first:"
+        echo "      python3 /usr/libexec/timecrate/pq-envelope.py unwrap --input KIT --output inner.gpg \\"
+        echo "        --ml-kem-secret pq-secret.pem$([ -f "$MCELIECE_SECRET" ] && echo ' --mceliece-secret mceliece-secret.pem')$([ -f "$PQ_SIGN_PUBLIC" ] && echo ' --sig-public pq-sign-public.pem')"
+        echo "  1b. If line 1 starts with TIMECRATE-PQ1, unwrap with openssl 3.5+:"
+        echo "      head -n1 KIT | cut -d' ' -f4 | base64 -d > kem.ct"
+        echo "      openssl pkeyutl -decap -inkey pq-secret.pem -in kem.ct -secret kem.ss"
+        echo "      od -An -tx1 -v kem.ss | tr -d ' \\n' > kem.pass"
+        echo "      tail -n +2 KIT | gpg --batch --pinentry-mode loopback --passphrase-file kem.pass -d -o inner.gpg"
+      fi
+      echo "  2. Import legacy GPG decryption secret + signing PUBLIC key, then decrypt & verify:"
+      echo "     gpg --import <legacy GPG secret below> && gpg --import <legacy GPG signing public below>"
+      echo "     gpg --status-file st.txt -o kit.tar.zst -d inner.gpg   # (or KIT for classic)"
+      echo "     grep VALIDSIG st.txt   # MUST match Legacy GPG Signing Fpr above"
     fi
+    echo "  (full steps: RESTORE.md and BREAK-GLASS.md, https://github.com/spencernorton/timecrate)"
     if [ -f "$PQ_SECRET" ]; then
+      if [ -n "$pq_seed" ]; then
+        echo
+        echo "--- PQ SECRET KEY — COMPACT SEED (ML-KEM-1024, 172 B PEM — sufficient alone on OpenSSL 3.5+) ---"
+        echo "Fingerprint (SHA-256 of the public key): $(pq_fpr)"
+        printf '%s\n' "$pq_seed"
+      fi
       echo
-      echo "--- PQ SECRET KEY (ML-KEM-1024, PEM — opens the PQ envelope of hybrid kits) ---"
+      echo "--- PQ SECRET KEY (ML-KEM-1024, full PEM — opens PQ3/PQ2/PQ1 kits) ---"
       echo "Fingerprint (SHA-256 of the public key): $(pq_fpr)"
       cat "$PQ_SECRET"
       if [ -f "$PQ_PUBLIC" ]; then
@@ -2999,15 +3187,25 @@ cmd_escrow_doc(){
     fi
     if [ -f "$PQ_SIGN_PUBLIC" ]; then
       echo
-      echo "--- PQ SIGNING PUBLIC KEY ($PQ_SIGN_ALG, PEM — verifies PQ2 outer signatures) ---"
+      echo "--- PQ SIGNING PUBLIC KEY ($PQ_SIGN_ALG, PEM — verifies PQ3/PQ2 signatures) ---"
       echo "Fingerprint (SHA-256 of the public key): $(pq_sign_fpr)"
       cat "$PQ_SIGN_PUBLIC"
     fi
     if [ -f "$MCELIECE_SECRET" ]; then
       echo
-      echo "--- CLASSIC MCELIECE SECRET KEY ($MCELIECE_ALG — non-lattice KEM secret) ---"
+      echo "--- CLASSIC MCELIECE SECRET KEY ($MCELIECE_ALG — code-based KEM secret) ---"
       echo "Fingerprint (SHA-256 of the public key): $(mceliece_fpr)"
       cat "$MCELIECE_SECRET"
+    fi
+    if [ -f "$SECRET_ESCROW" ]; then
+      echo
+      echo "--- LEGACY GPG SECRET KEY (RSA-4096, ASCII-armored — pre-3.5 kits only) ---"
+      cat "$SECRET_ESCROW"
+      if [ -f "$SIGNING_PUB" ]; then
+        echo
+        echo "--- LEGACY GPG SIGNING PUBLIC KEY (fpr: $(cat "$SIGNING_FILE" 2>/dev/null || echo '?')) ---"
+        cat "$SIGNING_PUB"
+      fi
     fi
   } > "$sheet"
   if [ "$fmt" = pdf ]; then
@@ -3020,32 +3218,74 @@ cmd_escrow_doc(){
   chmod 600 "$out"
   log "escrow document ($fmt): $out"
   if [ "$fmt" = txt ] && have qrencode; then
-    if qrencode -8 -o "${out%.txt}.qr.png" < "$SECRET_ESCROW" 2>/dev/null; then
-      log "QR of the key: ${out%.txt}.qr.png (scan to recover the key with no digital copy)"
-    else warn "key too large for a single QR — the printed text is authoritative"; fi
-  elif [ "$fmt" = txt ]; then warn "install qrencode (apt install qrencode) for a scannable paper QR of the key"; fi
+    if [ -n "$pq_seed" ]; then
+      if printf '%s\n' "$pq_seed" | qrencode -8 -o "${out%.txt}.pq-secret.qr.png" 2>/dev/null; then
+        log "QR of compact ML-KEM-1024 seed: ${out%.txt}.pq-secret.qr.png (172 B PEM — scannable paper recovery)"
+      fi
+    fi
+    if [ -f "$PQ_SIGN_PUBLIC" ]; then
+      if qrencode -8 -o "${out%.txt}.pq-sign-pub.qr.png" < "$PQ_SIGN_PUBLIC" 2>/dev/null; then
+        log "QR of SLH-DSA signing public key: ${out%.txt}.pq-sign-pub.qr.png"
+      fi
+    fi
+    if [ -f "$SECRET_ESCROW" ]; then
+      if qrencode -8 -o "${out%.txt}.qr.png" < "$SECRET_ESCROW" 2>/dev/null; then
+        log "QR of legacy GPG key: ${out%.txt}.qr.png"
+      else warn "legacy GPG key too large for a single QR — the printed text is authoritative"; fi
+    fi
+  elif [ "$fmt" = txt ]; then warn "install qrencode (apt install qrencode) for scannable paper QRs of the keys"; fi
   echo; echo ">> PRINT $out and store it offline. This is your last-resort recovery key. <<"
 }
 
 cmd_recovery_drill(){
-  # PROVE an escrowed key alone can decrypt a real backup on the remote, in a throwaway keyring.
+  # PROVE escrowed key(s) alone decrypt & authenticate real backups on the remote (wiped-OS simulation).
+  # Works completely GPG-free for Full-PQE (TIMECRATE-PQ3) kits, and seamlessly verifies legacy
+  # PQ2/PQ1/classic kits when a GPG escrow key is also present.
   local keyfile="" ts="" sweep="$DRILL_SWEEP" pq_key_arg="" pq_sig_pub_arg="" mc_key_arg=""
   while [ $# -gt 0 ]; do case "$1" in
-    --sweep) [ $# -ge 2 ] || die "usage: $SELF recovery-drill [--sweep <N|all>] [--all] [--pq-key <file>] [<escrow-key.asc>] [<ts>]"; sweep="$2"; shift;;
+    --sweep) [ $# -ge 2 ] || die "usage: $SELF recovery-drill [--sweep <N|all>] [--all] [--pq-key <file>] [--mceliece-key <file>] [<escrow-key>] [<ts>]"; sweep="$2"; shift;;
     --sweep=*) sweep="${1#--sweep=}";;
     --all) sweep="all";;
     --pq-key) [ $# -ge 2 ] || die "--pq-key requires a path"; pq_key_arg="$2"; shift;;
     --pq-signing-pub) [ $# -ge 2 ] || die "--pq-signing-pub requires a path"; pq_sig_pub_arg="$2"; shift;;
     --mceliece-key) [ $# -ge 2 ] || die "--mceliece-key requires a path"; mc_key_arg="$2"; shift;;
     --*) die "unknown recovery-drill flag: $1";;
-    *) if [ -z "$keyfile" ]; then keyfile="$1"; elif [ -z "$ts" ]; then ts="$1"; else die "unexpected argument: $1"; fi;;
+    *)
+      if [ -f "$1" ]; then
+        if head -n1 "$1" 2>/dev/null | grep -q '^-----BEGIN TIMECRATE '; then
+          mc_key_arg="$1"
+        elif head -n1 "$1" 2>/dev/null | grep -qE '^-{5}BEGIN PRIVATE KEY-{5}$'; then
+          pq_key_arg="$1"
+        elif [ -z "$keyfile" ]; then
+          keyfile="$1"
+        elif [ -z "$ts" ]; then
+          ts="$1"
+        else
+          die "unexpected argument: $1"
+        fi
+      elif [ -z "$ts" ] && [[ "$1" =~ ^((timecrate|timemachine)-)?[0-9]{4}-[0-9]{2}-[0-9]{2}_ ]]; then
+        ts="$1"
+      elif [ -z "$keyfile" ]; then
+        keyfile="$1"
+      elif [ -z "$ts" ]; then
+        ts="$1"
+      else
+        die "unexpected argument: $1"
+      fi ;;
   esac; shift; done
   case "$sweep" in
     all) ;;
     *[^0-9]*|''|0) die "TIMECRATE_DRILL_SWEEP / --sweep must be 'all' or a positive integer (got '$sweep')";;
   esac
-  keyfile="${keyfile:-$SECRET_ESCROW}"
-  [ -f "$keyfile" ] || die "usage: $SELF recovery-drill [--sweep N|--all] [--pq-key <file>] [<escrow-key.asc>] [<ts>]  (default key: $SECRET_ESCROW)"
+  if [ -n "$keyfile" ] && [ ! -f "$keyfile" ]; then
+    die "escrow key file not found: $keyfile"
+  fi
+  if [ -z "$keyfile" ] && as_user test -f "$SECRET_ESCROW" 2>/dev/null; then
+    keyfile="$SECRET_ESCROW"
+  fi
+  if [ -z "$keyfile" ] && [ -z "$pq_key_arg" ] && ! as_user test -s "$PQ_SECRET" 2>/dev/null && [ -z "$PQ_ESCROW_KEY_CMD" ]; then
+    die "no escrowed secret key found ($PQ_SECRET / $SECRET_ESCROW) — pass --pq-key <file> or <escrow-key.asc>"
+  fi
   require_tools cloud
   # Serialize against nightly backup pruning when lockfile is writable (root / systemd drill).
   if [ -w "$LOCKFILE" ] || { [ ! -e "$LOCKFILE" ] && [ -w "$(dirname "$LOCKFILE")" ]; }; then
@@ -3056,16 +3296,24 @@ cmd_recovery_drill(){
   [ -z "$pq_key_arg" ] || export TC_PQ_SECRET_OVERRIDE="$pq_key_arg"
   [ -z "$pq_sig_pub_arg" ] || export TC_PQ_SIG_PUB_OVERRIDE="$pq_sig_pub_arg"
   [ -z "$mc_key_arg" ] || export TC_MC_SECRET_OVERRIDE="$mc_key_arg"
-  export GNUPGHOME="$t/gnupg"; mkdir -p "$GNUPGHOME"; chmod 700 "$GNUPGHOME"
-  log "importing ONLY the escrowed key into a throwaway keyring (simulating a wiped OS)…"
-  # a key file named on the command line is the operator's; the default one is the account's
-  if [ "$keyfile" = "$SECRET_ESCROW" ]; then user_cat "$keyfile" | gpg --batch --import 2>/dev/null
-  else gpg --batch --import "$keyfile" 2>/dev/null; fi || die "could not import key from '$keyfile'"
-  # the signing PUBLIC key rides along: the drill proves the escrow can AUTHENTICATE, not just decrypt
-  if ! { [ -f "$SIGNING_PUB" ] && user_cat "$SIGNING_PUB" | gpg --batch --import 2>/dev/null; }; then
-    warn "signing public key unavailable ($SIGNING_PUB) — this drill cannot verify the signature"
+
+  local gpg_ready=0 expected=""
+  if [ -n "$keyfile" ] && have gpg; then
+    export GNUPGHOME="$t/gnupg"; mkdir -p "$GNUPGHOME"; chmod 700 "$GNUPGHOME"
+    log "importing legacy GPG escrow key into throwaway keyring (for any pre-3.5 kits)…"
+    if [ "$keyfile" = "$SECRET_ESCROW" ]; then user_cat "$keyfile" | gpg --batch --import 2>/dev/null
+    else gpg --batch --import "$keyfile" 2>/dev/null; fi || die "could not import key from '$keyfile'"
+    if ! { [ -f "$SIGNING_PUB" ] && user_cat "$SIGNING_PUB" | gpg --batch --import 2>/dev/null; }; then
+      warn "legacy GPG signing public key unavailable ($SIGNING_PUB) — legacy GPG signatures cannot be verified"
+    fi
+    gpgconf --kill gpg-agent 2>/dev/null || true
+    gpg_ready=1
+    expected="${TIMECRATE_EXPECT_SIGNER:-}"
+    if [ -z "$expected" ] && read_signer_pin && [ -n "$PIN_GPG" ] && signer_pin_scope_ok; then expected="$PIN_GPG"; fi
+    [ -n "$expected" ] || expected="$(user_cat "$SIGNING_FILE" || true)"
+    [ -n "$expected" ] || expected="$(user_cat "$SIGNING_PUB" | gpg --batch --show-keys --with-colons 2>/dev/null | awk -F: '/^fpr/{print $10; exit}' || true)"
   fi
-  gpgconf --kill gpg-agent 2>/dev/null || true
+
   # the newest kit of either series, or the one named (a file name or a bare timestamp)
   local name
   if [ -n "$ts" ]; then name="$(resolve_kit "$REMOTE" "$ts")"
@@ -3084,32 +3332,49 @@ cmd_recovery_drill(){
     local age_days=$(( ( $(date +%s) - kit_epoch ) / 86400 )) max_age="${TIMECRATE_MAX_AGE_DAYS:-3}"
     [ "$age_days" -gt "$max_age" ] && warn "DRILL STALE: newest cloud kit is ${age_days}d old (> ${max_age}d) — backups may have STOPPED"
   fi
-  local kit="$t/kit.gpg"; log "fetching kit $ts from $REMOTE…"
+  local kit="$t/$name"; log "fetching kit $ts from $REMOTE…"
   rc_get "$REMOTE/$name" "$kit" || die "could not fetch $name from $REMOTE"
   [ -s "$kit" ] || die "fetched kit is empty ($kit) — check remote path $REMOTE"
-  log "decrypting with ONLY the escrowed key + verifying signature + archive listing…"
+  log "decrypting with ONLY the escrowed key(s) + verifying signature + archive listing…"
   local derr="$t/gpg-err" dec="$t/kit.tar.zst" st="$t/gpg-status"
-  local inner="$kit"
-  if kit_is_pq "$kit"; then inner="$t/kit-inner.gpg"; pq_unwrap "$kit" "$inner"; fi
-  set +e
-  gpg --batch --no-tty --yes --status-file "$st" -o "$dec" -d "$inner" 2>"$derr"
-  local grc=$?
-  zstd -dc "--long=$ZSTD_LONG" < "$dec" 2>/dev/null | tar -tf - >/dev/null 2>&1
-  local -a prc=("${PIPESTATUS[@]}")
-  set -e
-  local sig_ok=0 seen="" expected sig_msg="UNSIGNED kit"
-  expected="${TIMECRATE_EXPECT_SIGNER:-}"
-  if [ -z "$expected" ] && read_signer_pin && [ -n "$PIN_GPG" ]; then expected="$PIN_GPG"; fi
-  [ -n "$expected" ] || expected="$(user_cat "$SIGNING_FILE" || true)"
-  [ -n "$expected" ] || expected="$(user_cat "$SIGNING_PUB" | gpg --batch --show-keys --with-colons 2>/dev/null | awk -F: '/^fpr/{print $10; exit}' || true)"
-  if grep -q '^\[GNUPG:\] VALIDSIG ' "$st" 2>/dev/null; then
-    seen="$(awk '/^\[GNUPG:\] VALIDSIG /{print $3; exit}' "$st")"
-    if [ -z "$expected" ]; then
-      sig_msg="UNPINNED signature $seen (no expected signer configured — not trusted)"
-    elif [ "$seen" != "$expected" ]; then
-      sig_msg="signature from UNEXPECTED key $seen (expected: $expected)"
+  local kfmt grc=0 sig_ok=0 seen="" sig_msg="UNSIGNED kit"
+  local -a prc=(9 9)
+  kfmt="$(kit_pq_format "$kit")"
+  if [ "$kfmt" = pq3 ]; then
+    # Full PQE (TIMECRATE-PQ3): SLH-DSA signature verified BEFORE decapsulation, zero GPG.
+    if pq3_unwrap "$kit" "$dec"; then
+      grc=0
+      sig_ok=1
+      sig_msg="PQ signature verified (${PQ_VERIFIED_SIGNER:-pinned}, $PQ_SIGN_ALG)"
+      set +e
+      zstd -dc "--long=$ZSTD_LONG" < "$dec" 2>/dev/null | tar -tf - >/dev/null 2>&1
+      prc=("${PIPESTATUS[@]}")
+      set -e
     else
-      sig_ok=1; sig_msg="signature verified ($seen)"
+      grc=1
+      sig_msg="PQ3 signature/decrypt failed"
+    fi
+  else
+    [ "$gpg_ready" = 1 ] || die "kit $name is legacy ($kfmt) and requires GPG + an escrowed GPG secret key"
+    local inner="$kit"
+    if [ "$kfmt" = pq2 ] || [ "$kfmt" = pq1 ]; then
+      inner="$t/kit-inner.gpg"; pq_unwrap "$kit" "$inner"
+    fi
+    set +e
+    gpg --batch --no-tty --yes --status-file "$st" -o "$dec" -d "$inner" 2>"$derr"
+    grc=$?
+    zstd -dc "--long=$ZSTD_LONG" < "$dec" 2>/dev/null | tar -tf - >/dev/null 2>&1
+    prc=("${PIPESTATUS[@]}")
+    set -e
+    if grep -q '^\[GNUPG:\] VALIDSIG ' "$st" 2>/dev/null; then
+      seen="$(awk '/^\[GNUPG:\] VALIDSIG /{print $3; exit}' "$st")"
+      if [ -z "$expected" ]; then
+        sig_msg="UNPINNED signature $seen (no expected signer configured — not trusted)"
+      elif [ "$seen" != "$expected" ]; then
+        sig_msg="signature from UNEXPECTED key $seen (expected: $expected)"
+      else
+        sig_ok=1; sig_msg="signature verified ($seen)"
+      fi
     fi
   fi
   # ---- remote-wide checks: deletion/rollback detection + verify kits (all or rotating slice) ----
@@ -3162,7 +3427,7 @@ cmd_recovery_drill(){
   for vk in "${sweepkits[@]:-}"; do
     [ -n "$vk" ] || continue
     [ "$vk" = "$name" ] && { nver=$((nver+1)); continue; }
-    local vf="$t/allv.gpg" vst="$t/allv.st"
+    local vf="$t/allv.kit" vst="$t/allv.st"
     rc_get "$REMOTE/$vk" "$vf" 2>/dev/null || { badkits="${badkits:+$badkits, }$vk(fetch)"; continue; }
     RC_TRIES=1 rc_get "$REMOTE/$vk.sha256" "$vf.sha256" 2>/dev/null || true
     if [ -s "$vf.sha256" ] && [ "$(sha256sum "$vf" | cut -d' ' -f1)" != "$(awk '{print $1}' "$vf.sha256")" ]; then
@@ -3170,10 +3435,30 @@ cmd_recovery_drill(){
     fi
     local vfmt vrc_pq=0
     vfmt="$(kit_pq_format "$vf")"
+    if [ "$vfmt" = pq3 ]; then
+      # Full PQE sweep: PQ3 verifies mandatory SLH-DSA signature before streaming into zstd | tar.
+      set +e
+      pq3_unwrap "$vf" - 2>/dev/null \
+        | zstd -dc "--long=$ZSTD_LONG" 2>/dev/null | tar -tf - >/dev/null 2>&1
+      local -a vrc3=("${PIPESTATUS[@]}")
+      set -e
+      if [ "${vrc3[0]:-9}" != 0 ]; then
+        badkits="${badkits:+$badkits, }$vk(pq3-verify)"
+      elif [ "${vrc3[1]:-9}" != 0 ] || [ "${vrc3[2]:-9}" != 0 ]; then
+        badkits="${badkits:+$badkits, }$vk(archive)"
+      else
+        nver=$((nver+1))
+      fi
+      rm -f "$vf" "$vf.sha256"
+      continue
+    fi
+    if [ "$gpg_ready" != 1 ]; then
+      badkits="${badkits:+$badkits, }$vk(no-gpg-key)"
+      rm -f "$vf" "$vf.sha256"
+      continue
+    fi
     set +e
     if [ "$vfmt" = pq2 ]; then
-      # Stream PQ2 unwrap straight into gpg | zstd | tar -tf - (zero extra inner file on disk;
-      # PQ2 verifies SLH-DSA signature before streaming).
       pq_unwrap "$vf" - 2>/dev/null \
         | gpg --batch --no-tty --yes --status-file "$vst" -o - -d 2>/dev/null \
         | zstd -dc "--long=$ZSTD_LONG" 2>/dev/null | tar -tf - >/dev/null 2>&1
@@ -3242,13 +3527,13 @@ cmd_recovery_drill(){
     write_escrow_confirmed 2>/dev/null || true
     printf '%s drill PASSED %s\n' "$(date -Is)" "$ts" | user_write -a "$STATE_DIR/log" 2>/dev/null || true
     write_status
-    log "RECOVERY DRILL PASSED — the escrowed key alone decrypts AND authenticates a real backup ($sig_msg)."
+    log "RECOVERY DRILL PASSED — the escrowed key(s) alone decrypt AND authenticate a real backup ($sig_msg)."
   else
     printf '%s drill FAILED %s\n' "$(date -Is)" "$ts" | user_write -a "$STATE_DIR/log" 2>/dev/null || true
     write_status
-    warn "stage exits: gpg=$grc zstd=${prc[0]:-?} tar=${prc[1]:-?}; sig: $sig_msg; gpg: $(tail -2 "$derr" | tr '\n' ' ')"
+    warn "stage exits: decrypt=$grc zstd=${prc[0]:-?} tar=${prc[1]:-?}; sig: $sig_msg${derr:+; detail: $(tail -2 "$derr" 2>/dev/null | tr '\n' ' ')}"
     [ -z "$extra_fail" ] || warn "remote checks: $extra_fail"
-    die "RECOVERY DRILL FAILED — ${extra_fail:-kit $ts did not decrypt+verify with key '$keyfile'}. FIX ESCROW/SIGNING/REMOTE BEFORE TRUSTING IT."
+    die "RECOVERY DRILL FAILED — ${extra_fail:-kit $ts did not decrypt+verify}. FIX ESCROW/SIGNING/REMOTE BEFORE TRUSTING IT."
   fi
 }
 
@@ -4141,41 +4426,79 @@ ALERT_SEVERITY="critical"
 # A pre-v1.7.0 empty file is read as CONFIRMED-BUT-UNKNOWN and reported that way. It is never
 # silently upgraded — inventing a fingerprint for it would be the same lie in a new place.
 read_escrow(){
-  ESC_STATE=none; ESC_FPR=""; ESC_WHEN=""; ESC_PQ_FPR=""; ESC_MC_FPR=""
-  local text line; text="$(user_cat "$ESCROW_FILE")" || return 0
-  ESC_FPR="$(sed -n 1p <<< "$text")"
+  ESC_STATE=none; ESC_FPR=""; ESC_WHEN=""; ESC_PQ_FPR=""; ESC_MC_FPR=""; ESC_PQ_SIG=""
+  local text line l1; text="$(user_cat "$ESCROW_FILE")" || return 0
+  l1="$(sed -n 1p <<< "$text")"
+  case "$l1" in
+    pq:*) ESC_PQ_FPR="${l1#pq:}" ;;
+    *)    ESC_FPR="$l1" ;;
+  esac
   ESC_WHEN="$(sed -n 2p <<< "$text")"
   while IFS= read -r line; do
     case "$line" in
       pq=*)       ESC_PQ_FPR="${line#pq=}";;
       mceliece=*) ESC_MC_FPR="${line#mceliece=}";;
+      pq_sign=*)  ESC_PQ_SIG="${line#pq_sign=}";;
     esac
   done <<< "$text"
-  if [ -n "$ESC_FPR" ]; then ESC_STATE=confirmed; else ESC_STATE=unknown; fi
+  if [ -n "$ESC_FPR" ] || [ -n "$ESC_PQ_FPR" ]; then ESC_STATE=confirmed; else ESC_STATE=unknown; fi
+}
+
+# Evaluate whether the recorded escrow matches the currently active keys for the configured posture.
+# Sets ESC_EVAL (none|unknown|stale|confirmed) and ESC_OK (true|false).
+ESC_EVAL=none; ESC_OK=false
+escrow_eval_state(){
+  local cur_gpg="${1:-}" cur_pq="${2:-}" cur_mc="${3:-}" cur_pqsig="${4:-}"
+  read_escrow
+  ESC_EVAL="$ESC_STATE"; ESC_OK=false
+  [ "$ESC_STATE" = confirmed ] || return 0
+  if [ -n "$ESC_PQ_SIG" ] && [ -n "$cur_pqsig" ] && [ "$ESC_PQ_SIG" != "$cur_pqsig" ]; then ESC_EVAL=stale; return 0; fi
+  # Active posture checks:
+  if crypto_is_pure_pq; then
+    if [ -n "$cur_pq" ] && [ "$ESC_PQ_FPR" != "$cur_pq" ]; then ESC_EVAL=stale; return 0; fi
+    if [ "$CRYPTO" = pq-mceliece ] && [ -n "$cur_mc" ] && [ "$ESC_MC_FPR" != "$cur_mc" ]; then ESC_EVAL=stale; return 0; fi
+    if [ -n "$ESC_MC_FPR" ] && [ -n "$cur_mc" ] && [ "$ESC_MC_FPR" != "$cur_mc" ]; then ESC_EVAL=stale; return 0; fi
+    if [ -n "$ESC_FPR" ] && [ -n "$cur_gpg" ] && [ "$ESC_FPR" != "$cur_gpg" ]; then ESC_EVAL=stale; return 0; fi
+  else
+    if [ -n "$cur_gpg" ] && [ "$ESC_FPR" != "$cur_gpg" ]; then ESC_EVAL=stale; return 0; fi
+    if [ "$CRYPTO" != classic ] && [ -n "$cur_pq" ] && [ "$ESC_PQ_FPR" != "$cur_pq" ]; then ESC_EVAL=stale; return 0; fi
+    if [ "$CRYPTO" = hybrid-mceliece ] && [ -n "$cur_mc" ] && [ "$ESC_MC_FPR" != "$cur_mc" ]; then ESC_EVAL=stale; return 0; fi
+    if [ -n "$ESC_PQ_FPR" ] && [ -n "$cur_pq" ] && [ "$ESC_PQ_FPR" != "$cur_pq" ]; then ESC_EVAL=stale; return 0; fi
+    if [ -n "$ESC_MC_FPR" ] && [ -n "$cur_mc" ] && [ "$ESC_MC_FPR" != "$cur_mc" ]; then ESC_EVAL=stale; return 0; fi
+  fi
+  ESC_OK=true
 }
 
 write_escrow_confirmed(){
-  local fpr pfpr mfpr
+  local fpr pfpr mfpr sfpr head1
   fpr="$(user_line "$RECIPIENTS_FILE" || true)"
   pfpr="$(pq_fpr || true)"
   mfpr="$(mceliece_fpr || true)"
-  { printf '%s\n' "$fpr"
+  sfpr="$(pq_sign_fpr || true)"
+  if [ -n "$fpr" ]; then head1="$fpr"
+  elif [ -n "$pfpr" ]; then head1="pq:$pfpr"
+  else return 1; fi
+  { printf '%s\n' "$head1"
     date -Is
     [ -z "$pfpr" ] || printf 'pq=%s\n' "$pfpr"
     [ -z "$mfpr" ] || printf 'mceliece=%s\n' "$mfpr"
+    [ -z "$sfpr" ] || printf 'pq_sign=%s\n' "$sfpr"
   } | user_write "$ESCROW_FILE" 2>/dev/null || true
 }
 
 # secret half of $1 present in the tool keyring?
-key_secret_present(){ [ -n "${1:-}" ] && gpg_tc --list-secret-keys "$1" >/dev/null 2>&1; }
+key_secret_present(){ [ -n "${1:-}" ] && have gpg && gpg_tc --list-secret-keys "$1" >/dev/null 2>&1; }
 
 keyring_blocker(){
   if [ -d "$CONF_DIR" ] && ! { as_user test -r "$CONF_DIR" && as_user test -x "$CONF_DIR"; }; then
     printf '%s' "$CONF_DIR"; return 0
   fi
-  if [ -e "$RECIPIENTS_FILE" ] && ! as_user test -r "$RECIPIENTS_FILE"; then
-    printf '%s' "$RECIPIENTS_FILE"; return 0
-  fi
+  local f
+  for f in "$PQ_PUBLIC" "$PQ_SECRET" "$PQ_SIGN_PUBLIC" "$PQ_SIGN_SECRET" "$MCELIECE_PUBLIC" "$MCELIECE_SECRET" "$RECIPIENTS_FILE"; do
+    if [ -e "$f" ] && ! as_user test -r "$f"; then
+      printf '%s' "$f"; return 0
+    fi
+  done
   if [ -d "$GNUPGHOME_TC" ] && ! { as_user test -r "$GNUPGHOME_TC" && as_user test -x "$GNUPGHOME_TC"; }; then
     printf '%s' "$GNUPGHOME_TC"; return 0
   fi
@@ -4189,7 +4512,7 @@ keyring_readable(){ [ -z "$(keyring_blocker)" ]; }
 cmd_keys(){
   local json=0
   [ "${1:-}" = --json ] && json=1
-  local efpr sfpr esec ssec spub pqfpr pqsigfpr mcfpr spinned=false
+  local efpr sfpr esec ssec spub pqfpr pqsigfpr mcfpr spinned=false pq_spinned=false gpg_spinned=false
   efpr="$(head -1 "$RECIPIENTS_FILE" 2>/dev/null || true)"
   sfpr="$(head -1 "$SIGNING_FILE" 2>/dev/null || true)"
   local readable=true owner="" blocker=""
@@ -4202,18 +4525,23 @@ cmd_keys(){
   ssec=false; key_secret_present "$sfpr" && ssec=true
   spub=false; [ -s "$SIGNING_PUB" ] && spub=true
   pqfpr="$(pq_fpr || true)"; pqsigfpr="$(pq_sign_fpr || true)"; mcfpr="$(mceliece_fpr || true)"
-  read_signer_pin && [ -n "$PIN_GPG" ] && spinned=true
-  read_escrow
+  if read_signer_pin && signer_pin_scope_ok; then
+    [ -n "$PIN_PQ_SIGN" ] && pq_spinned=true
+    [ -n "$PIN_GPG" ] && gpg_spinned=true
+  fi
+  signer_is_pinned && spinned=true
+  escrow_eval_state "$efpr" "$pqfpr" "$mcfpr" "$pqsigfpr"
 
   if [ "$json" = 1 ]; then
     TC_K_EFPR="$efpr" TC_K_SFPR="$sfpr" TC_K_ESEC="$esec" TC_K_SSEC="$ssec" TC_K_SPUB="$spub" \
-    TC_K_ESTATE="$ESC_STATE" TC_K_EWHO="$ESC_FPR" TC_K_EWHEN="$ESC_WHEN" \
-    TC_K_EPQ="$ESC_PQ_FPR" TC_K_EMC="$ESC_MC_FPR" \
+    TC_K_ESTATE="$ESC_EVAL" TC_K_ERAW="$ESC_STATE" TC_K_EWHO="${ESC_FPR:-$ESC_PQ_FPR}" TC_K_EWHEN="$ESC_WHEN" \
+    TC_K_EPQ="$ESC_PQ_FPR" TC_K_EMC="$ESC_MC_FPR" TC_K_EOK="$ESC_OK" \
     TC_K_ESCROW_FILE="$SECRET_ESCROW" TC_K_READABLE="$readable" TC_K_OWNER="$owner" \
     TC_K_CONFDIR="${blocker:-$CONF_DIR}" TC_K_PQFPR="$pqfpr" TC_K_PQSEC="$PQ_SECRET" \
     TC_K_PQPUB="$PQ_PUBLIC" TC_K_PQSIGFPR="$pqsigfpr" TC_K_PQSIGSEC="$PQ_SIGN_SECRET" \
     TC_K_PQSIGPUB="$PQ_SIGN_PUBLIC" TC_K_MCFPR="$mcfpr" TC_K_MCSEC="$MCELIECE_SECRET" \
-    TC_K_MCPUB="$MCELIECE_PUBLIC" TC_K_SPINNED="$spinned" TC_K_CRYPTO="$CRYPTO" \
+    TC_K_MCPUB="$MCELIECE_PUBLIC" TC_K_SPINNED="$spinned" TC_K_PQSPINNED="$pq_spinned" \
+    TC_K_GPGSPINNED="$gpg_spinned" TC_K_CRYPTO="$CRYPTO" \
     python3 -c '
 import json, os
 e = os.environ.get
@@ -4222,7 +4550,11 @@ print(json.dumps({
   "signing_fpr": e("TC_K_SFPR",""), "signing_secret_present": e("TC_K_SSEC")=="true",
   "signing_public_present": e("TC_K_SPUB")=="true",
   "signer_pinned": e("TC_K_SPINNED")=="true",
-  "escrow_state": e("TC_K_ESTATE","none"), "escrow_fpr": e("TC_K_EWHO",""),
+  "pq_signer_pinned": e("TC_K_PQSPINNED")=="true",
+  "gpg_signer_pinned": e("TC_K_GPGSPINNED")=="true",
+  "escrow_state": e("TC_K_ESTATE","none"), "escrow_raw_state": e("TC_K_ERAW","none"),
+  "escrow_confirmed": e("TC_K_EOK")=="true",
+  "escrow_fpr": e("TC_K_EWHO",""),
   "escrow_when": e("TC_K_EWHEN",""), "escrow_pq_fpr": e("TC_K_EPQ",""),
   "escrow_mceliece_fpr": e("TC_K_EMC",""),
   "escrow_file_on_box": os.path.exists(e("TC_K_ESCROW_FILE","")),
@@ -4236,7 +4568,7 @@ print(json.dumps({
   "mceliece_fpr": e("TC_K_MCFPR",""),
   "mceliece_secret_present": os.path.exists(e("TC_K_MCSEC","")),
   "mceliece_public_present": os.path.exists(e("TC_K_MCPUB","")),
-  "crypto": e("TC_K_CRYPTO","classic"),
+  "crypto": e("TC_K_CRYPTO","pq"),
 }))'
     return 0
   fi
@@ -4249,53 +4581,42 @@ print(json.dumps({
     printf '                 sudo chown -hR %s: %s\n' "$TC_USER" "$CONF_DIR"
     return 0
   fi
-  if [ -n "$efpr" ]; then
-    printf '  encryption   %s  (RSA-4096)\n' "$efpr"
-    if [ "$esec" = true ]; then
-      printf '  secret half  ON THIS BOX — this machine can decrypt its own backups\n'
-    else
-      printf '  secret half  NOT on this box — encrypt-only (hardened, or never imported).\n'
-      printf '               Restoring here needs '\''%s import-key <escrowed file>'\''\n' "$SELF"
-    fi
-  else
-    printf '  encryption   NONE CONFIGURED — nothing can be backed up or restored yet.\n'
-    printf '               Recovering an existing machine?  %s import-key <escrowed file>\n' "$SELF"
-    printf '               Setting up a brand new one?      %s init\n' "$SELF"
-  fi
-  if [ -n "$sfpr" ]; then
-    printf '  signing      %s  (secret %s, public key %s, root pin %s)\n' "$sfpr" \
-      "$([ "$ssec" = true ] && echo present || echo absent)" \
-      "$([ "$spub" = true ] && echo present || echo MISSING)" \
-      "$([ "$spinned" = true ] && echo active || echo unset)"
-  else
-    printf '  signing      none — kits from this box would be unsigned (pre-v1.3.0 behaviour)\n'
-  fi
   if [ -n "$pqfpr" ]; then
     printf '  post-quantum %s  (ML-KEM-1024, secret %s; kit posture: %s)\n' "$pqfpr" \
-      "$([ -f "$PQ_SECRET" ] && echo present || echo absent)" "$CRYPTO"
+      "$([ -f "$PQ_SECRET" ] && echo 'ON THIS BOX — can decrypt' || echo 'NOT on this box — encrypt-only')" "$CRYPTO"
+  elif [ -z "$efpr" ]; then
+    printf '  encryption   NONE CONFIGURED — nothing can be backed up or restored yet.\n'
+    printf '               Recovering an existing machine?  %s pq import pq-secret.pem\n' "$SELF"
+    printf '               Setting up a brand new one?      %s init\n' "$SELF"
   else
-    printf '  post-quantum none — kits use the classic GPG envelope (posture: %s). Add one: %s pq init\n' "$CRYPTO" "$SELF"
+    printf '  post-quantum none — run '\''%s pq init'\'' to enable Full PQE (posture: %s)\n' "$SELF" "$CRYPTO"
   fi
   if [ -n "$pqsigfpr" ]; then
-    printf '  pq signing   %s  (%s, secret %s, public %s)\n' "$pqsigfpr" "$PQ_SIGN_ALG" \
+    printf '  pq signing   %s  (%s, secret %s, public %s, root pin %s)\n' "$pqsigfpr" "$PQ_SIGN_ALG" \
       "$([ -f "$PQ_SIGN_SECRET" ] && echo present || echo absent)" \
-      "$([ -f "$PQ_SIGN_PUBLIC" ] && echo present || echo MISSING)"
+      "$([ -f "$PQ_SIGN_PUBLIC" ] && echo present || echo MISSING)" \
+      "$([ "$pq_spinned" = true ] && echo active || echo unset)"
   fi
   if [ -n "$mcfpr" ]; then
     printf '  mceliece     %s  (%s, secret %s)\n' "$mcfpr" "$MCELIECE_ALG" \
       "$([ -f "$MCELIECE_SECRET" ] && echo present || echo absent)"
   fi
-  case "$ESC_STATE" in
+  if [ -n "$efpr" ]; then
+    printf '  legacy gpg   %s  (RSA-4096, secret %s)\n' "$efpr" \
+      "$([ "$esec" = true ] && echo 'on box' || echo 'not on box — encrypt-only')"
+  fi
+  if [ -n "$sfpr" ]; then
+    printf '  legacy sign  %s  (RSA-4096, secret %s, public %s, root pin %s)\n' "$sfpr" \
+      "$([ "$ssec" = true ] && echo present || echo absent)" \
+      "$([ "$spub" = true ] && echo present || echo MISSING)" \
+      "$([ "$gpg_spinned" = true ] && echo active || echo unset)"
+  fi
+  case "$ESC_EVAL" in
     none)      printf '  escrow       NOT CONFIRMED — if the secret key is lost these backups are unrecoverable\n';;
     unknown)   printf '  escrow       confirmed, but by a pre-1.7.0 version that did not record which key or when.\n'
                printf '               Re-run '\''sudo %s escrow-confirm'\'' to record it properly.\n' "$SELF";;
-    confirmed) if [ "$ESC_FPR" = "$efpr" ] \
-                  && { [ -z "$ESC_PQ_FPR" ] || [ -z "$pqfpr" ] || [ "$ESC_PQ_FPR" = "$pqfpr" ]; } \
-                  && { [ -z "$ESC_MC_FPR" ] || [ -z "$mcfpr" ] || [ "$ESC_MC_FPR" = "$mcfpr" ]; }; then
-                 printf '  escrow       confirmed %s for %s\n' "$ESC_WHEN" "$ESC_FPR"
-               else
-                 printf '  escrow       STALE — confirmed for %s, but current keys changed (re-escrow & confirm)\n' "$ESC_FPR"
-               fi;;
+    stale)     printf '  escrow       STALE — current keys changed since last confirmation (re-escrow & confirm)\n';;
+    confirmed) printf '  escrow       confirmed %s for %s\n' "$ESC_WHEN" "${ESC_PQ_FPR:-$ESC_FPR}";;
   esac
 }
 
@@ -4351,10 +4672,11 @@ pq_import_file(){
 # checks must never touch the live one, because the failure mode is only visible years later at a
 # restore.
 cmd_import_key(){
-  local src="" spub="" pqkey="" pqspub="" replace=0 yes=0 dry=0
+  local src="" spub="" pqkey="" pqspub="" mckey="" replace=0 yes=0 dry=0
   while [ $# -gt 0 ]; do case "$1" in
     --signing-pub)    spub="${2:-}"; shift;;
     --pq-key)         pqkey="${2:-}"; shift;;
+    --mceliece-key)   mckey="${2:-}"; shift;;
     --pq-signing-pub) pqspub="${2:-}"; shift;;
     --replace) replace=1;;
     --yes|-y) yes=1;;
@@ -4362,8 +4684,48 @@ cmd_import_key(){
     --*) die "unknown import-key flag: $1";;
     *) src="$1";;
   esac; shift; done
-  [ -n "$src" ] || die "usage: $SELF import-key <file|-> [--signing-pub <file>] [--pq-key <file>] [--pq-signing-pub <file>] [--replace] [--yes] [--dry-run]"
 
+  # Pure-PQE import: allow `import-key --pq-key <file> [--mceliece-key <file>] [--pq-signing-pub <file>]`
+  # with no legacy GPG file at all!
+  if [ -z "$src" ]; then
+    [ -n "$pqkey" ] || [ -n "$mckey" ] || [ -n "$pqspub" ] \
+      || die "usage: $SELF import-key [<file|->] [--signing-pub <file>] [--pq-key <file>] [--mceliece-key <file>] [--pq-signing-pub <file>] [--replace] [--yes] [--dry-run]"
+    if [ "$dry" = 1 ]; then
+      local df
+      for df in "$pqkey" "$mckey" "$pqspub"; do
+        [ -n "$df" ] || continue
+        local vj; vj="$(python3 "$PQ_HELPER" validate "$df" 2>&1)" || die "$df: $vj"
+        printf '%s\n' "$vj" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("fpr",""))'
+      done
+      warn "validated PQ key(s). NOT imported (--dry-run)."
+      return 0
+    fi
+    [ -z "$pqkey" ] || pq_import_file "$pqkey" "$replace"
+    [ -z "$mckey" ] || pq_import_file "$mckey" "$replace"
+    [ -z "$pqspub" ] || pq_import_file "$pqspub" "$replace"
+    write_status
+    log "check it worked:  $SELF verify-key"
+    return 0
+  fi
+
+  # If positional $src is a PQ key file (PEM / TIMECRATE McEliece), handle directly without GPG!
+  if [ "$src" != - ] && [ -r "$src" ] && head -n5 "$src" 2>/dev/null | grep -qE '^-{5}BEGIN (PRIVATE KEY|PUBLIC KEY|TIMECRATE )'; then
+    if [ "$dry" = 1 ]; then
+      local vj; vj="$(python3 "$PQ_HELPER" validate "$src" 2>&1)" || die "$src: $vj"
+      printf '%s\n' "$vj" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("fpr",""))'
+      warn "validated PQ key ($src). NOT imported (--dry-run)."
+      return 0
+    fi
+    pq_import_file "$src" "$replace"
+    [ -z "$pqkey" ] || pq_import_file "$pqkey" "$replace"
+    [ -z "$mckey" ] || pq_import_file "$mckey" "$replace"
+    [ -z "$pqspub" ] || pq_import_file "$pqspub" "$replace"
+    write_status
+    log "check it worked:  $SELF verify-key"
+    return 0
+  fi
+
+  require_gpg
   local t; t="$(mktemp -d)"; chmod 700 "$t"
   TC_TMP="$t"; trap 'gpgconf --homedir "$TC_TMP/ring" --kill gpg-agent >/dev/null 2>&1 || true; rm -rf -- "$TC_TMP"' EXIT
   local key="$t/in.asc"
@@ -4430,12 +4792,13 @@ cmd_import_key(){
     warn "no signing public key here — restore can decrypt but cannot AUTHENTICATE a kit. Import it with --signing-pub (it is on the escrow sheet)."
   fi
   [ -z "$pqkey" ] || pq_import_file "$pqkey" "$replace"
+  [ -z "$mckey" ] || pq_import_file "$mckey" "$replace"
   [ -z "$pqspub" ] || pq_import_file "$pqspub" "$replace"
   write_status
   log "check it worked:  $SELF verify-key"
 }
 
-# "Can THIS box read my backups?" — works on classic, PQ1, and PQ2 hybrid kits.
+# "Can THIS box read my backups?" — works on PQ3 (full PQE), PQ2, PQ1, and classic kits.
 cmd_verify_key(){
   local deep=0
   while [ $# -gt 0 ]; do case "$1" in
@@ -4444,11 +4807,10 @@ cmd_verify_key(){
     *) die "verify-key takes no arguments";;
   esac; shift; done
   require_tools cloud
-  local cur; cur="$(head -1 "$RECIPIENTS_FILE" 2>/dev/null || true)"
-  if [ -z "$cur" ] && ! keyring_readable; then
+  if ! has_any_identity && ! keyring_readable; then
     die "cannot read the keyring: $(keyring_blocker) is owned by $(stat -c '%U' "$(keyring_blocker)" 2>/dev/null || echo '?') and you are $(id -un). Hand it back with:  sudo chown -hR $(id -un): $CONF_DIR  — this is NOT the same as having no key"
   fi
-  [ -n "$cur" ] || die "no key configured — run '$SELF import-key <escrowed file>' first"
+  has_any_identity || die "no key configured — run '$SELF pq import pq-secret.pem' (or '$SELF import-key <escrowed file>') first"
 
   local name
   name="$(rc lsf "$REMOTE" --include "$KIT_GLOB" 2>/dev/null | kit_sort | tail -1)" || true
@@ -4459,33 +4821,33 @@ cmd_verify_key(){
 
   if [ "$deep" = 1 ]; then
     log "fetching $name and decrypting it in full…"
-    rc_get "$REMOTE/$name" "$t/kit.gpg" || die "could not fetch $name"
-    decrypt_verified "$t/kit.gpg" "$t/out.bin"
+    rc_get "$REMOTE/$name" "$t/$name" || die "could not fetch $name"
+    decrypt_verified "$t/$name" "$t/out.bin"
     log "VERIFY-KEY OK (deep) — this box decrypted and authenticated $name"
     return 0
   fi
 
-  # Header only: 64 KiB covers classic GPG packets, PQ1 headers, and PQ2 JSON headers.
-  rc cat "$REMOTE/$name" --count 65536 > "$t/head.gpg" 2>/dev/null || die "could not read $name"
-  local fmt; fmt="$(kit_pq_format "$t/head.gpg")"
-  local has_gpg_enc=0
-  if gpg_tc --list-secret-keys --with-colons 2>/dev/null \
-       | awk -F: '($1=="sec"||$1=="ssb") && tolower($12) ~ /e/ {f=1} END{exit !f}'; then
-    has_gpg_enc=1
-  fi
+  # Header only: 64 KiB covers PQ3/PQ2 JSON headers, PQ1 headers, and classic GPG packets.
+  rc cat "$REMOTE/$name" --count 65536 > "$t/head.kit" 2>/dev/null || die "could not read $name"
+  local fmt; fmt="$(kit_pq_format "$t/head.kit")"
 
-  if [ "$fmt" = pq2 ]; then
-    [ -n "$PQ_HELPER" ] && have python3 || die "cannot inspect PQ2 header of $name (pq-envelope.py missing)"
-    local info; info="$(python3 "$PQ_HELPER" info "$t/head.gpg" 2>/dev/null)" || die "corrupt PQ2 header in $name"
-    local have_ml have_mc have_sig have_ml_sec=0 have_mc_sec=0
+  if [ "$fmt" = pq3 ] || [ "$fmt" = pq2 ]; then
+    [ -n "$PQ_HELPER" ] && have python3 || die "cannot inspect ${fmt^^} header of $name (pq-envelope.py missing)"
+    local info; info="$(python3 "$PQ_HELPER" info "$t/head.kit" 2>/dev/null)" || die "corrupt ${fmt^^} header in $name"
+    local have_ml have_mc have_sig have_ml_sec=0 have_mc_sec=0 has_gpg_enc=0
     have_ml="$(pq_fpr || true)"; have_mc="$(mceliece_fpr || true)"; have_sig="$(pq_sign_fpr || true)"
     [ -s "$PQ_SECRET" ] && have_ml_sec=1
     [ -s "$MCELIECE_SECRET" ] && have_mc_sec=1
+    if [ "$fmt" = pq2 ] && have gpg && gpg_tc --list-secret-keys --with-colons 2>/dev/null \
+         | awk -F: '($1=="sec"||$1=="ssb") && tolower($12) ~ /e/ {f=1} END{exit !f}'; then
+      has_gpg_enc=1
+    fi
     local check_msg
-    check_msg="$(TC_VK_INFO="$info" TC_VK_ML="$have_ml" TC_VK_MLSEC="$have_ml_sec" \
+    check_msg="$(TC_VK_FMT="$fmt" TC_VK_INFO="$info" TC_VK_ML="$have_ml" TC_VK_MLSEC="$have_ml_sec" \
       TC_VK_MC="$have_mc" TC_VK_MCSEC="$have_mc_sec" TC_VK_SIG="$have_sig" \
       TC_VK_GPG="$has_gpg_enc" python3 -c '
 import json, os, sys
+fmt = os.environ["TC_VK_FMT"]
 info = json.loads(os.environ["TC_VK_INFO"])
 have_ml = os.environ["TC_VK_ML"]
 have_mc = os.environ["TC_VK_MC"]
@@ -4518,33 +4880,46 @@ if sig:
         errs.append(f"missing PQ signing public key ({sfpr[:16]}...) — import with: timecrate pq import pq-sign-public.pem")
     elif have_sig != sfpr:
         errs.append(f"PQ signing public key mismatch: kit signed by {sfpr[:16]}..., box holds {have_sig[:16]}")
-if os.environ["TC_VK_GPG"] != "1":
-    errs.append("no GPG encryption secret key on this box — import with: timecrate import-key <file>")
+elif fmt == "pq3":
+    errs.append("PQ3 kit header is missing mandatory PQ signature metadata")
+if fmt == "pq2" and os.environ["TC_VK_GPG"] != "1":
+    errs.append("no legacy GPG encryption secret key on this box — import with: timecrate import-key <file>")
 if errs:
     print("; ".join(errs)); sys.exit(1)
 print(", ".join(desc))
-')" || die "this box CANNOT read PQ2 hybrid kit $name — $check_msg"
-    log "VERIFY-KEY OK — $name is a PQ2 hybrid kit ($check_msg) and this box holds the matching PQ secret(s) + GPG encryption secret"
-    log "  header check only (inner GPG recipient is encrypted inside the PQ envelope); '$SELF verify-key --deep' decrypts and authenticates the whole kit."
+')" || die "this box CANNOT read ${fmt^^} kit $name — $check_msg"
+    if [ "$fmt" = pq3 ]; then
+      log "VERIFY-KEY OK — $name is a Full-PQE (TIMECRATE-PQ3) kit ($check_msg) and this box holds the matching PQ secret(s) and signing public key"
+      log "  header check only; '$SELF verify-key --deep' decrypts and authenticates the whole kit."
+    else
+      log "VERIFY-KEY OK — $name is a legacy PQ2 hybrid kit ($check_msg) and this box holds the matching PQ secret(s) + GPG encryption secret"
+      log "  header check only (inner GPG recipient is encrypted inside the PQ envelope); '$SELF verify-key --deep' decrypts and authenticates the whole kit."
+    fi
     return 0
   fi
 
+  require_gpg
+  local has_gpg_enc=0
+  if gpg_tc --list-secret-keys --with-colons 2>/dev/null \
+       | awk -F: '($1=="sec"||$1=="ssb") && tolower($12) ~ /e/ {f=1} END{exit !f}'; then
+    has_gpg_enc=1
+  fi
   if [ "$fmt" = pq1 ]; then
     local hdr alg fpr have_ml
-    hdr="$(head -c 8192 -- "$t/head.gpg" | head -n1)"
+    hdr="$(head -c 8192 -- "$t/head.kit" | head -n1)"
     alg="$(printf '%s' "$hdr" | cut -d' ' -f2)"; fpr="$(printf '%s' "$hdr" | cut -d' ' -f3)"
     [ "$alg" = "ML-KEM-1024" ] || die "this box CANNOT read $name — unsupported PQ1 algorithm '$alg'"
-    [ -s "$PQ_SECRET" ] || die "this box CANNOT read PQ1 hybrid kit $name — no PQ secret key at $PQ_SECRET (import with: $SELF pq import pq-secret.pem)"
+    [ -s "$PQ_SECRET" ] || die "this box CANNOT read legacy PQ1 hybrid kit $name — no PQ secret key at $PQ_SECRET (import with: $SELF pq import pq-secret.pem)"
     have_ml="$(pq_fpr || true)"
-    [ "$have_ml" = "$fpr" ] || die "this box CANNOT read PQ1 hybrid kit $name — kit uses PQ key ${fpr:0:16}..., box holds ${have_ml:0:16}"
-    [ "$has_gpg_enc" = 1 ] || die "this box CANNOT read PQ1 hybrid kit $name — PQ secret matches, but no GPG encryption secret is installed ($SELF import-key <file>)"
-    log "VERIFY-KEY OK — $name is a PQ1 hybrid kit (ML-KEM-1024 ${fpr:0:16}...) and this box holds the matching PQ secret + GPG encryption secret"
+    [ "$have_ml" = "$fpr" ] || die "this box CANNOT read legacy PQ1 hybrid kit $name — kit uses PQ key ${fpr:0:16}..., box holds ${have_ml:0:16}"
+    [ "$has_gpg_enc" = 1 ] || die "this box CANNOT read legacy PQ1 hybrid kit $name — PQ secret matches, but no GPG encryption secret is installed ($SELF import-key <file>)"
+    log "VERIFY-KEY OK — $name is a legacy PQ1 hybrid kit (ML-KEM-1024 ${fpr:0:16}...) and this box holds the matching PQ secret + GPG encryption secret"
     log "  header check only (inner GPG recipient is encrypted inside the PQ envelope); '$SELF verify-key --deep' decrypts and authenticates the whole kit."
     return 0
   fi
 
   local want
-  want="$(gpg --batch --list-only --list-packets "$t/head.gpg" 2>/dev/null \
+  want="$(gpg --batch --list-only --list-packets "$t/head.kit" 2>/dev/null \
           | sed -n 's/.*keyid \([0-9A-Fa-f]*\).*/\1/p' | tr 'a-f' 'A-F' | sort -u)" || true
   [ -n "$want" ] || die "could not read the recipient key-id from $name"
 
@@ -4619,15 +4994,19 @@ cmd_pq(){
       write_status
       ;;
     export)
-      local out="" which="ml"
+      local out="" which="ml" seed_only=0
       while [ $# -gt 0 ]; do case "$1" in
-        --mceliece) which="mc";;
-        --out) out="${2:-}"; shift;;
+        --mceliece)  which="mc";;
+        --seed-only) seed_only=1;;
+        --out)       out="${2:-}"; shift;;
         --*) die "unknown pq export flag: $1";;
-        *) die "usage: $SELF pq export [--mceliece] [--out <file>]";;
+        *) die "usage: $SELF pq export [--mceliece] [--seed-only] [--out <file>]";;
       esac; shift; done
       local src="$PQ_SECRET" label="ML-KEM-1024"
-      if [ "$which" = mc ]; then src="$MCELIECE_SECRET"; label="$MCELIECE_ALG"; fi
+      if [ "$which" = mc ]; then
+        [ "$seed_only" != 1 ] || die "--seed-only applies to ML-KEM keys only"
+        src="$MCELIECE_SECRET"; label="$MCELIECE_ALG"
+      fi
       [ -s "$src" ] || die "no $label secret key on this box ($src) — hardened or not initialized"
       if [ -n "$out" ]; then
         local abs; abs="$(readlink -f "$out" 2>/dev/null || printf '%s' "$out")"
@@ -4641,30 +5020,57 @@ cmd_pq(){
                esac
              done < <(build_include);;
         esac
-        umask 077; install -m 600 "$src" "$out" || die "could not write $out"
+        umask 077
+        if [ "$seed_only" = 1 ]; then
+          [ -n "$PQ_HELPER" ] || die "pq-envelope.py required for --seed-only export"
+          python3 "$PQ_HELPER" seed-export --secret "$src" --output "$out" || die "could not write seed-only key to $out"
+        else
+          install -m 600 "$src" "$out" || die "could not write $out"
+        fi
         log "$label secret key written to $out — store offline with your recovery sheet."
       else
-        cat "$src"
+        if [ "$seed_only" = 1 ]; then
+          [ -n "$PQ_HELPER" ] || die "pq-envelope.py required for --seed-only export"
+          python3 "$PQ_HELPER" seed-export --secret "$src" || die "could not export seed-only key"
+        else
+          cat "$src"
+        fi
       fi
       ;;
     enable|disable)
-      local target="hybrid"
+      local target="pq"
       if [ "$sub" = disable ]; then target="classic"
       elif [ -n "${1:-}" ]; then target="$1"; fi
       case "$target" in
-        classic) ;;
+        pq)
+          pq_supported || die "pq requires OpenSSL 3.5+ with ML-KEM-1024"
+          pq_sig_supported || die "pq requires OpenSSL 3.5+ with $PQ_SIGN_ALG"
+          [ -s "$PQ_PUBLIC" ] || die "no ML-KEM-1024 key yet — run '$SELF pq init' first"
+          [ -s "$PQ_SIGN_SECRET" ] && [ -s "$PQ_SIGN_PUBLIC" ] || die "no $PQ_SIGN_ALG signing key yet — run '$SELF pq init --signing' first" ;;
+        pq-mceliece)
+          pq_supported || die "pq-mceliece requires OpenSSL 3.5+ with ML-KEM-1024"
+          pq_sig_supported || die "pq-mceliece requires OpenSSL 3.5+ with $PQ_SIGN_ALG"
+          pq_mceliece_supported || die "pq-mceliece requires the 'mceliece' or 'python3-mceliece' package"
+          [ -s "$PQ_PUBLIC" ] || die "no ML-KEM-1024 key yet — run '$SELF pq init --mceliece' first"
+          [ -s "$PQ_SIGN_SECRET" ] && [ -s "$PQ_SIGN_PUBLIC" ] || die "no $PQ_SIGN_ALG signing key yet — run '$SELF pq init --signing' first"
+          [ -s "$MCELIECE_PUBLIC" ] || die "no Classic McEliece key yet — run '$SELF pq init --mceliece' first" ;;
+        classic)
+          warn "posture 'classic' is legacy (RSA-4096 GPG only); full PQE ('pq' or 'pq-mceliece') is recommended" ;;
         hybrid)
+          warn "posture 'hybrid' is legacy (wraps RSA-4096 GPG); full PQE ('pq' or 'pq-mceliece') is recommended"
           pq_supported || die "hybrid requires OpenSSL 3.5+ with ML-KEM-1024"
           [ -s "$PQ_PUBLIC" ] || die "no ML-KEM-1024 key yet — run '$SELF pq init' first" ;;
         hybrid-mceliece)
+          warn "posture 'hybrid-mceliece' is legacy (wraps RSA-4096 GPG); full PQE ('pq-mceliece') is recommended"
           pq_supported || die "hybrid-mceliece requires OpenSSL 3.5+ with ML-KEM-1024"
           pq_mceliece_supported || die "hybrid-mceliece requires the 'mceliece' or 'python3-mceliece' package"
           [ -s "$PQ_PUBLIC" ] || die "no ML-KEM-1024 key yet — run '$SELF pq init --mceliece' first"
           [ -s "$MCELIECE_PUBLIC" ] || die "no Classic McEliece key yet — run '$SELF pq init --mceliece' first" ;;
         hybrid-pq1)
+          warn "posture 'hybrid-pq1' is legacy; full PQE ('pq') is recommended"
           pq_supported || die "hybrid-pq1 requires OpenSSL 3.5+ with ML-KEM-1024"
           [ -s "$PQ_PUBLIC" ] || die "no ML-KEM-1024 key yet — run '$SELF pq init' first" ;;
-        *) die "unknown posture '$target' — expected classic, hybrid, hybrid-mceliece or hybrid-pq1";;
+        *) die "unknown posture '$target' — expected pq or pq-mceliece (legacy: hybrid, hybrid-mceliece, hybrid-pq1, classic)";;
       esac
       write_user_setting TIMECRATE_CRYPTO "$target"
       CRYPTO="$target"
@@ -4688,7 +5094,8 @@ try: caps = json.loads(e("TC_PQ_CAPS") or "{}")
 except Exception: caps = {}
 print(json.dumps({
   "supported": e("TC_PQ_SUP") == "1",
-  "format": "pq2",
+  "format": "pq3",
+  "pq3": bool(caps.get("pq3")),
   "alg": "ML-KEM-1024",
   "fpr": e("TC_PQ_FPR", ""),
   "secret_present": os.path.exists(e("TC_PQ_SEC", "")),
@@ -4706,20 +5113,20 @@ print(json.dumps({
   "mceliece": bool(caps.get("mceliece")),
   "mceliece_backend": caps.get("mceliece_backend", ""),
   "aead": bool(caps.get("aead")),
-  "crypto": e("TC_PQ_CRYPTO", "classic"),
+  "crypto": e("TC_PQ_CRYPTO", "pq"),
 }))'
         return 0
       fi
       local has_slh=0 has_mc=0
       printf '%s' "$caps" | grep -q '"slh_dsa": *true' && has_slh=1
       printf '%s' "$caps" | grep -q '"mceliece": *true' && has_mc=1
-      echo "Post-quantum (TIMECRATE-PQ2 streaming AEAD envelope; PQ1 backward-compatible)"
+      echo "Post-quantum (TIMECRATE-PQ3 Full PQE streaming AEAD + SLH-DSA; PQ2/PQ1/classic readable)"
       printf '  openssl ML-KEM   %s\n' "$([ "$sup" = 1 ] && echo 'available (ML-KEM-1024)' || echo 'NOT available (need OpenSSL 3.5+)')"
       printf '  openssl SLH-DSA  %s\n' "$([ "$has_slh" = 1 ] && echo "available ($PQ_SIGN_ALG, hash-based)" || echo 'NOT available')"
       printf '  Classic McEliece %s\n' "$([ "$has_mc" = 1 ] && echo "available ($MCELIECE_ALG, code-based)" || echo 'not installed (optional: apt install mceliece python3-mceliece)')"
       if [ -n "$pqfpr" ]; then
         printf '  ML-KEM key       %s  (secret %s)\n' "$pqfpr" \
-          "$([ -f "$PQ_SECRET" ] && echo 'ON THIS BOX — can open hybrid kits' || echo 'NOT on this box (escrow only)')"
+          "$([ -f "$PQ_SECRET" ] && echo 'ON THIS BOX — can decrypt PQ kits' || echo 'NOT on this box (escrow only)')"
       else
         printf '  ML-KEM key       NONE — run: %s pq init\n' "$SELF"
       fi

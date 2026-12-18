@@ -1,4 +1,4 @@
-.TH TIMECRATE\-GUI 1 "2026-12-01" "timecrate 3.4.0" "User Commands"
+.TH TIMECRATE\-GUI 1 "2026-12-18" "timecrate 3.5.0" "User Commands"
 .SH NAME
 timecrate\-gui \- graphical front-end for Timecrate backups
 .SH SYNOPSIS
@@ -68,9 +68,11 @@ mirroring. Choosing a folder shows the backup counts at both locations before sw
 a remote deletes nothing and does not revoke provider access.
 .TP
 .B Security
-Encryption algorithm selection (Classic, Hybrid PQ2, Dual\-KEM PQ2), post\-quantum key status and
-generation/import, GPG encryption key status with import/export, signing key status and root
-pinning, escrow confirmation, printable TXT and PDF recovery sheets, and decryption verification.
+Full PQE posture selection (Full PQE ML\-KEM\-1024, Full PQE Dual\-KEM ML\-KEM + McEliece),
+one\-click migration prompt if a legacy posture is active, post\-quantum key status and
+generation/import, encryption key import/export, signing key status and root pinning, escrow
+confirmation, printable TXT and PDF recovery sheets (with compact seed\-only ML\-KEM QR codes),
+and decryption verification.
 .B harden
 is reported here but not offered because its safety check requires an interactive terminal; run it
 from

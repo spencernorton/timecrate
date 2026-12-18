@@ -2,9 +2,42 @@
 
 All notable changes to Timecrate are documented here.
 
-## Unreleased
+## 3.5.0 — 2026-12-18
 
-- `timecrate` and `timecrate-gui` recommend `norvi-archive-keyring`, and the package names NorviTech as its maintainer.
+- **Full Post-Quantum Encryption (`TIMECRATE-PQ3`, `.tar.zst.pq`) by default.** New backups use pure
+  post-quantum cryptography with zero GPG and zero RSA (`TIMECRATE_CRYPTO=pq`, or `pq-mceliece` to
+  combine lattice `ML-KEM-1024` with code-based `Classic-McEliece-6960119`): `tar` + `zstd` streams
+  directly into `pq-envelope.py` as root, encrypted with streaming chunked AES-256-GCM AEAD keyed by
+  an algorithm+length-framed HKDF-SHA512 KEM combiner (binding header digest as AAD) and signed with a
+  mandatory hash-based `SLH-DSA-SHA2-256f` (FIPS 205) signature verified before decapsulation.
+  Removing the inner GPG stage also eliminates unencrypted root archive bytes crossing into an
+  unprivileged `gpg` subprocess during backup.
+- **100% backward compatibility across every kit format.** Existing `TIMECRATE-PQ2`, `TIMECRATE-PQ1`,
+  `classic` GPG, and pre-3.0 `timemachine-*` `.tar.zst.gpg` kits are listed, verified, restored,
+  drilled, capstone-tested, and pruned alongside `.tar.zst.pq` kits as one timestamp-ordered series.
+  Legacy creation postures (`hybrid`, `hybrid-mceliece`, `hybrid-pq1`, `classic`) remain available
+  only via explicit CLI configuration with deprecation warnings and are retired from `init` and
+  `timecrate-gui`.
+- **GPG-free operation and compact seed-only PQ escrow.** `init`, `backup`, `verify`, `restore`,
+  `recovery-drill`, `verify-key`, `import-key`, `harden`, `break-glass`, `escrow-doc`, `demo`, and
+  capstone VM recovery all work without `gnupg` installed (`gnupg`/`gpg-agent` moved to `Recommends:`
+  in `debian/control`). Added `timecrate pq export --seed-only` (172-byte OpenSSL 3.5 seed-only
+  `ML-KEM-1024` PEM) and updated `escrow-doc` (TXT + PDF) to carry the compact scannable ML-KEM seed
+  QR code, SLH-DSA signing public key, optional Classic McEliece secret, and Full-PQE break-glass steps.
+- **Hardened PQ envelope and escrow controls.** Fail-closed OpenSSL algorithm detection (blocking
+  non-PQ keys), secret-derived ML-KEM decapsulation fingerprint verification, duplicate-KEM rejection,
+  `0o600` zero-overwritten temporary secret files, mandatory root-owned `/etc/timecrate/signer.pin`
+  (`pq_sign=`) enforcement for `restore --to-root`, escrow staleness detection across ML-KEM,
+  Classic McEliece, SLH-DSA, and legacy GPG key changes, and independent SSH/command escrow checks
+  (`TIMECRATE_ESCROW_SSH_PQ_PATH`, `TIMECRATE_ESCROW_SSH_MCELIECE_PATH`,
+  `TIMECRATE_MCELIECE_ESCROW_KEY_CMD`).
+- **Desktop window (`timecrate-gui`) Full-PQE migration.** Security posture selector now offers only
+  `Full PQE (ML-KEM-1024)` and `Full PQE Dual-KEM (ML-KEM + McEliece)`; machines still on a legacy
+  posture see a one-click `Switch to Full PQE` prompt. Key status, import/export, root signer pinning,
+  escrow status, and first-run setup work cleanly with zero GPG keys while displaying legacy GPG keys
+  when present.
+- `timecrate` and `timecrate-gui` recommend `norvi-archive-keyring`, and the package names NorviTech
+  as its maintainer.
 
 ## 3.4.0 — 2026-12-01
 

@@ -1,4 +1,4 @@
-.TH TIMECRATE 1 "2026-12-01" "timecrate 3.4.0" "System Administration"
+.TH TIMECRATE 1 "2026-12-18" "timecrate 3.5.0" "System Administration"
 .SH NAME
 timecrate \- encrypted, signed, off\-site disaster\-recovery backup
 .SH SYNOPSIS
@@ -19,17 +19,24 @@ A kit is built with
 .BR tar (1),
 compressed with
 .BR zstd (1)
-and encrypted to a GPG public key with an AES\-256 session cipher. It is also signed by a
-standalone key, and every path that extracts a kit verifies that signature
+and encrypted with Full Post\-Quantum Encryption (\fBTIMECRATE\-PQ3\fR, \fI.tar.zst.pq\fR):
+\fBML\-KEM\-1024\fR (and optionally \fBClassic\-McEliece\-6960119\fR) + HKDF\-SHA512 + streaming
+chunked AES\-256\-GCM AEAD, signed by a standalone hash\-based \fBSLH\-DSA\-SHA2\-256f\fR key.
+Every path that extracts a kit verifies that signature
 .B before
 writing a single byte \(em a kit that is not signed by the expected key is refused, because
-anyone who can write to the remote could otherwise plant one.
+anyone who can write to the remote could otherwise plant one. Earlier \fBTIMECRATE\-PQ2\fR,
+\fBTIMECRATE\-PQ1\fR and classic GPG (\fI.tar.zst.gpg\fR) kits remain fully readable.
 .PP
-Recovery deliberately needs nothing but
-.BR gpg (1),
+Recovery deliberately needs nothing installed from this package: only
+.BR openssl (1)
+(with \fIpq\-envelope.py\fR),
 .BR zstd (1)
 and
-.BR tar (1).
+.BR tar (1)
+for Full\-PQE kits, plus
+.BR gpg (1)
+only for legacy pre\-3.5 kits.
 See
 .B break\-glass
 and
@@ -38,9 +45,11 @@ in
 .IR /usr/share/doc/timecrate/ .
 .SH COMMANDS
 .TP
-.B init " [\fB\-\-new\-identity\fR]"
-Generate the encryption and signing keypairs and print the escrow instructions. Run once. Safe to
-re\-run: existing keys are kept.
+.B init " [\fB\-\-mceliece\fR] [\fB\-\-classic\fR] [\fB\-\-new\-identity\fR]"
+Generate the post\-quantum encryption (\fBML\-KEM\-1024\fR, plus optional
+\fBClassic\-McEliece\-6960119\fR with \fB\-\-mceliece\fR) and \fBSLH\-DSA\-SHA2\-256f\fR signing
+keypairs and print the escrow instructions. Run once. Safe to re\-run: existing keys are kept.
+Pass \fB\-\-classic\fR only for deprecated legacy GPG key generation.
 .TP
 .B backup " [\-\-dry\-run] [\-\-no\-upload] [\-\-keep\-staging] [\-\-force]"
 Build a kit and upload it. Requires root.
@@ -145,19 +154,22 @@ Self\-test the whole crypto and fidelity pipeline offline in a throwaway keyring
 forged\-kit refusal. No root, no network.
 .TP
 .B escrow\-doc " [\fB\-\-format\fR \fBtxt\fR|\fBpdf\fR] [\fIoutfile\fR]"
-Write a printable recovery sheet holding the secret key, the signing public key, the
-post\-quantum secret key when one exists, and the manual recovery steps, as plain text or as a
-PDF (\fB\-\-format\fR, or a \fB.pdf\fR suffix). Refuses to write anywhere inside the backup set.
+Write a printable recovery sheet holding the compact 172\-byte seed\-only \fBML\-KEM\-1024\fR
+secret key (with scannable QR code), full PQ secret key, \fBSLH\-DSA\fR signing public key,
+optional \fBClassic McEliece\fR secret, legacy GPG keys when present, and the manual recovery
+steps, as plain text or as a PDF (\fB\-\-format\fR, or a \fB.pdf\fR suffix). Refuses to write
+anywhere inside the backup set.
 .TP
-.B pq " \fBinit\fR [\fB\-\-mceliece\fR|\fB\-\-signing\fR] | \fBimport\fR \fIfile\fR [\fB\-\-replace\fR] | \fBexport\fR [\fB\-\-mceliece\fR] [\fB\-\-out\fR \fIfile\fR] | \fBenable\fR [\fIposture\fR] | \fBdisable\fR | \fBstatus\fR [\fB\-\-json\fR]"
-Manage post\-quantum keys and kit encryption posture. With
-.B TIMECRATE_CRYPTO=hybrid
-each new kit is wrapped inline in a streaming \fBTIMECRATE\-PQ2\fR envelope (ML\-KEM\-1024 +
-HKDF\-SHA512 + chunked AES\-256\-GCM AEAD + hash\-based SLH\-DSA\-SHA2\-256f signature); with
-.B TIMECRATE_CRYPTO=hybrid\-mceliece
-a non\-lattice Classic McEliece 6960119 KEM is combined alongside ML\-KEM\-1024 (requires the
-optional \fBmceliece\fR or \fBpython3\-mceliece\fR package). \fBinit\fR also initializes PQ keys.
-Classic and legacy \fBTIMECRATE\-PQ1\fR kits remain readable in every posture.
+.B pq " \fBinit\fR [\fB\-\-mceliece\fR|\fB\-\-signing\fR] | \fBimport\fR \fIfile\fR [\fB\-\-replace\fR] | \fBexport\fR [\fB\-\-mceliece\fR] [\fB\-\-seed\-only\fR] [\fB\-\-out\fR \fIfile\fR] | \fBenable\fR [\fIposture\fR] | \fBdisable\fR | \fBstatus\fR [\fB\-\-json\fR]"
+Manage post\-quantum keys and kit encryption posture. Default posture is
+.B TIMECRATE_CRYPTO=pq
+(Full PQE \fBTIMECRATE\-PQ3\fR, \fI.tar.zst.pq\fR: \fBML\-KEM\-1024\fR + HKDF\-SHA512 + chunked
+AES\-256\-GCM AEAD + mandatory hash\-based \fBSLH\-DSA\-SHA2\-256f\fR signature, zero GPG). With
+.B TIMECRATE_CRYPTO=pq\-mceliece
+a non\-lattice \fBClassic McEliece 6960119\fR KEM is combined alongside \fBML\-KEM\-1024\fR
+(requires the optional \fBmceliece\fR or \fBpython3\-mceliece\fR package). Legacy postures
+(\fBhybrid\fR, \fBhybrid\-mceliece\fR, \fBhybrid\-pq1\fR, \fBclassic\fR) remain deprecated CLI
+opt\-ins; existing kits of every format remain 100% readable in every posture.
 .TP
 .B local " \fBlist\fR | \fBprune\fR [\fB\-\-yes\fR] [\fB\-\-force\fR]"
 List or safely remove stranded local kits in staging once superseded on the remote.
@@ -237,15 +249,15 @@ provider.
 Report the encryption and signing keys, whether each secret half is present on this machine, and
 whether the escrow has been confirmed \(em and for which key. Needs no privileges.
 .TP
-.B import\-key " \fIfile\fR|\fB\-\fR [\fB\-\-signing\-pub\fR \fIfile\fR] [\fB\-\-replace\fR] [\fB\-\-yes\fR] [\fB\-\-dry\-run\fR]"
-Import an escrowed secret key onto a rebuilt machine. The key is validated in a throwaway keyring
-before the real one is touched: it must be RSA on its encryption\-capable part, carry a secret
-half, and not be expired or revoked.
+.B import\-key " [\fIfile\fR|\fB\-\fR] [\fB\-\-pq\-key\fR \fIfile\fR] [\fB\-\-mceliece\-key\fR \fIfile\fR] [\fB\-\-pq\-signing\-pub\fR \fIfile\fR] [\fB\-\-signing\-pub\fR \fIfile\fR] [\fB\-\-replace\fR] [\fB\-\-yes\fR] [\fB\-\-dry\-run\fR]"
+Import escrowed secret key(s) onto a rebuilt machine. Accepts PQ PEM keys (\fIpq\-secret.pem\fR,
+compact seed\-only ML\-KEM PEM, \fImceliece\-secret.pem\fR, \fIpq\-sign\-public.pem\fR) directly
+with zero GPG, or a legacy GPG key validated in a throwaway keyring before the live store is
+touched.
 .B \-\-dry\-run
 validates and reports the fingerprint without importing.
 .B \-\-replace
-re\-points new backups at the imported key while keeping the superseded secret, so archives
-encrypted to it stay readable.
+re\-points new backups at the imported key.
 .TP
 .B verify\-key " [\fB\-\-deep\fR]"
 Answer whether \fIthis\fR machine can read the newest archive on the remote, by matching its
@@ -365,8 +377,12 @@ else is reported as a failed delivery, and makes
 .B alerts test
 fail. A wrapper script is the way to pass arguments.
 .SH OFF\-BOX ESCROW
+.B TIMECRATE_PQ_ESCROW_KEY_CMD
+(plus optional
+.B TIMECRATE_MCELIECE_ESCROW_KEY_CMD
+for Dual\-KEM and
 .B TIMECRATE_ESCROW_KEY_CMD
-names an executable that prints the escrowed secret key, ASCII\-armored, on standard output \(em
+for legacy GPG) names an executable that prints the escrowed secret key on standard output \(em
 from a password manager's command\-line tool or a secret store. It runs as root with
 .I /etc/timecrate.env
 in its environment. The monthly drill decrypts with the key it prints, which proves the copy that
@@ -374,15 +390,22 @@ survives a wiped machine rather than the one on it, and
 .B harden
 compares its fingerprint before shredding anything.
 .B TIMECRATE_ESCROW_SSH
-is the other route: a host holding a copy of the escrow file, compared by hash.
+(with
+.BR TIMECRATE_ESCROW_SSH_PQ_PATH ,
+.B TIMECRATE_ESCROW_SSH_MCELIECE_PATH
+and optional legacy
+.BR TIMECRATE_ESCROW_SSH_PATH )
+is the other route: a host holding copies of the escrow files, compared by hash.
 .SH KITS FROM EARLIER VERSIONS
-Releases before 3.0.0 named kits
-.IR timemachine\-<timestamp>.tar.zst.gpg ,
+Releases before 3.5.0 wrote
+.IR timecrate\-<timestamp>.tar.zst.gpg
+(and releases before 3.0.0 wrote
+.IR timemachine\-<timestamp>.tar.zst.gpg
 with a
 .I TIMEMACHINE\-MANIFESTS
-directory inside. Every command reads them: they are listed, verified, restored, drilled and
-pruned together with
-.I timecrate\-*
+directory inside). Every command reads all of them: they are listed, verified, restored, drilled
+and pruned together with Full\-PQE
+.I timecrate\-*.tar.zst.pq
 kits, as one series ordered by timestamp. Nothing needs renaming. See
 .I MIGRATING.md
 for moving a machine from the previous package names.

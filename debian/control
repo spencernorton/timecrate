@@ -10,13 +10,11 @@ Homepage: https://github.com/spencernorton/timecrate
 Package: timecrate
 Architecture: all
 Depends: ${misc:Depends},
-         gnupg,
-         gpg-agent,
          openssl,
          python3:any,
          rclone,
          zstd
-Recommends: qrencode, norvi-archive-keyring
+Recommends: gnupg, gpg-agent, qrencode, norvi-archive-keyring
 Suggests: mceliece,
           openssh-client,
           python3-mceliece,
@@ -36,7 +34,8 @@ Description: encrypted, signed off-site disaster-recovery backup
  provider, and restoring an archive older than the newest recorded one is
  refused unless you ask for it explicitly.
  .
- Recovery deliberately needs nothing but gpg, zstd and tar, so a restore does
+ Recovery deliberately needs nothing beyond OpenSSL (with pq-envelope.py),
+ zstd and tar (plus gpg only for legacy pre-3.5 kits), so a restore does
  not depend on this package being installable. A scheduled drill proves that
  claim against a real archive using only the escrowed key. The backup, drill
  and capstone timers are enabled on installation and kept across upgrades.

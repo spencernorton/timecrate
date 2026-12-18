@@ -230,8 +230,9 @@ vm_put(){
 command -v multipass >/dev/null 2>&1 || fail "multipass not installed"
 command -v runuser   >/dev/null 2>&1 || fail "runuser not available (needed to drop to $TC_USER)"
 [ -n "$USER_HOME" ] && [ -d "$USER_HOME" ] || fail "cannot resolve a home for TC_USER=$TC_USER"
-[ -r "$CONF/timecrate-secret.asc" ] || [ -n "${TIMECRATE_ESCROW_KEY_CMD:-}" ] \
-  || fail "no escrowed secret key at $CONF/timecrate-secret.asc (and TIMECRATE_ESCROW_KEY_CMD is unset)"
+[ -r "${TIMECRATE_PQ_SECRET:-$CONF/pq-secret.pem}" ] || [ -n "${TIMECRATE_PQ_ESCROW_KEY_CMD:-}" ] \
+  || [ -r "$CONF/timecrate-secret.asc" ] || [ -n "${TIMECRATE_ESCROW_KEY_CMD:-}" ] \
+  || fail "no escrowed decryption key at $CONF/pq-secret.pem or $CONF/timecrate-secret.asc (and escrow commands unset)"
 # a folder destination (an attached drive, a NAS mount) needs no rclone config at all, and must
 # not open one: a config that is password-encrypted would stop the fetch to ask for it
 case "$REMOTE" in /*) RCONF=/dev/null;; *) [ -r "$RCONF" ] || fail "no rclone config at $RCONF";; esac
@@ -288,47 +289,36 @@ esac
 if [ -z "$KIT" ]; then
   fail "no kit on $REMOTE to rebuild from"
 else
-  rem rclone --config "$RCONF" copyto "$REMOTE/$KIT" "$WORK/kit.tar.zst.gpg" 2>/dev/null || true
-  [ -s "$WORK/kit.tar.zst.gpg" ] || fail "could not fetch $KIT"
+  KIT_LOCAL="kit.tar.zst.gpg"
+  case "$KIT" in *.tar.zst.pq) KIT_LOCAL="kit.tar.zst.pq";; esac
+  KIT_BASE="${KIT%.tar.zst.pq}"; KIT_BASE="${KIT_BASE%.tar.zst.gpg}"
+  rem rclone --config "$RCONF" copyto "$REMOTE/$KIT" "$WORK/$KIT_LOCAL" 2>/dev/null || true
+  [ -s "$WORK/$KIT_LOCAL" ] || fail "could not fetch $KIT"
   rem rclone --config "$RCONF" copyto "$REMOTE/$KIT.sha256" "$WORK/kit.sha256" 2>/dev/null || true
   if [ -s "$WORK/kit.sha256" ]; then
-    # The kit is fetched under a fixed local name, so the checksum file has to name that instead of
-    # the remote one for `sha256sum -c` to work in the guest. Rewritten AS TC_USER: as a root shell
-    # redirection — which is what this was — TC_USER could plant kit.sha256.new as a symlink to any
-    # root-writable path between the mktemp and the write, and root would truncate the target for
-    # them. Reading the file as root is no safer: the same symlink makes root copy the first token
-    # of a root-only file into a directory the user owns.
-    asuser sh -c 'sed -E "s|[[:space:]]+.*$|  kit.tar.zst.gpg|" "$1/kit.sha256" > "$1/kit.sha256.new" \
-                    && mv "$1/kit.sha256.new" "$1/kit.sha256"' _ "$WORK" \
+    asuser sh -c 'sed -E "s|[[:space:]]+.*$|  $2|" "$1/kit.sha256" > "$1/kit.sha256.new" \
+                    && mv "$1/kit.sha256.new" "$1/kit.sha256"' _ "$WORK" "$KIT_LOCAL" \
       || fail "could not rewrite the kit checksum for local verification"
   fi
-  rem rclone --config "$RCONF" copyto "$REMOTE/${KIT%.tar.zst.gpg}.meta.json" "$WORK/kit.meta.json" 2>/dev/null || true
-  if [ -r "$CONF/timecrate-secret.asc" ]; then
-    asuser cp "$CONF/timecrate-secret.asc" "$WORK/escrow-key.asc" \
-      || fail "could not stage the escrowed key (is $CONF readable by $TC_USER?)"
-  elif [ -n "${TIMECRATE_ESCROW_KEY_CMD:-}" ]; then
-    timeout 60 "$TIMECRATE_ESCROW_KEY_CMD" 2>/dev/null | asuser sh -c 'umask 077; cat > "$1"' _ "$WORK/escrow-key.asc" || true
-    asuser grep -q 'BEGIN PGP PRIVATE KEY BLOCK' "$WORK/escrow-key.asc" 2>/dev/null \
-      || fail "TIMECRATE_ESCROW_KEY_CMD did not return a secret key for hardened capstone recovery"
-  else
-    fail "could not stage the escrowed key (missing $CONF/timecrate-secret.asc and TIMECRATE_ESCROW_KEY_CMD)"
-  fi
-  asuser cp "$CONF/timecrate-signing-public.asc" "$WORK/signing-pub.asc" 2>/dev/null || true
-  # Hybrid recovery (PQ1 or PQ2) needs its escrowed PQ secret(s) and helper in the guest.
-  pq_hdr="$(asuser head -c 13 "$WORK/kit.tar.zst.gpg" 2>/dev/null || true)"
-  if [ "$pq_hdr" = "TIMECRATE-PQ1" ] || [ "$pq_hdr" = "TIMECRATE-PQ2" ]; then
+  rem rclone --config "$RCONF" copyto "$REMOTE/$KIT_BASE.meta.json" "$WORK/kit.meta.json" 2>/dev/null || true
+  pq_hdr="$(asuser head -c 13 "$WORK/$KIT_LOCAL" 2>/dev/null || true)"
+  # Stage PQ secret(s), PQ signing public key, and pq-envelope.py for PQ3 / PQ2 / PQ1 kits.
+  if [ "$pq_hdr" = "TIMECRATE-PQ3" ] || [ "$pq_hdr" = "TIMECRATE-PQ2" ] || [ "$pq_hdr" = "TIMECRATE-PQ1" ]; then
     pq_src="${TIMECRATE_PQ_SECRET:-$CONF/pq-secret.pem}"
     if asuser test -r "$pq_src"; then
-      asuser cp "$pq_src" "$WORK/pq-secret.pem" || fail "could not stage the PQ secret for hybrid recovery"
+      asuser cp "$pq_src" "$WORK/pq-secret.pem" || fail "could not stage the PQ secret for recovery"
     elif [ -n "${TIMECRATE_PQ_ESCROW_KEY_CMD:-}" ]; then
       timeout 60 "$TIMECRATE_PQ_ESCROW_KEY_CMD" 2>/dev/null | asuser sh -c 'umask 077; cat > "$1"' _ "$WORK/pq-secret.pem" || true
       asuser test -s "$WORK/pq-secret.pem" || fail "TIMECRATE_PQ_ESCROW_KEY_CMD returned no PQ secret key"
     else
-      fail "could not stage the PQ secret for hybrid recovery"
+      fail "could not stage the PQ secret for recovery"
     fi
-    if [ "$pq_hdr" = "TIMECRATE-PQ2" ]; then
+    if [ "$pq_hdr" = "TIMECRATE-PQ3" ] || [ "$pq_hdr" = "TIMECRATE-PQ2" ]; then
       pq_sig_pub="${TIMECRATE_PQ_SIGN_PUBLIC:-$CONF/pq-sign-public.pem}"
       asuser test -r "$pq_sig_pub" && asuser cp "$pq_sig_pub" "$WORK/pq-sign-public.pem" 2>/dev/null || true
+      if [ "$pq_hdr" = "TIMECRATE-PQ3" ] && ! asuser test -s "$WORK/pq-sign-public.pem"; then
+        fail "could not stage pq-sign-public.pem (mandatory for TIMECRATE-PQ3 verification)"
+      fi
       mc_src="${TIMECRATE_MCELIECE_SECRET:-$CONF/mceliece-secret.pem}"
       if asuser test -r "$mc_src"; then
         asuser cp "$mc_src" "$WORK/mceliece-secret.pem" 2>/dev/null || true
@@ -338,8 +328,22 @@ else
       for pqh in "$HERE/pq-envelope.py" /usr/libexec/timecrate/pq-envelope.py; do
         [ -r "$pqh" ] && { asuser cp "$pqh" "$WORK/pq-envelope.py"; break; }
       done
-      asuser test -s "$WORK/pq-envelope.py" || fail "could not stage pq-envelope.py for PQ2 recovery"
+      asuser test -s "$WORK/pq-envelope.py" || fail "could not stage pq-envelope.py for PQ recovery"
     fi
+  fi
+  # Legacy GPG keys are only needed when the kit is NOT TIMECRATE-PQ3 (full PQE).
+  if [ "$pq_hdr" != "TIMECRATE-PQ3" ]; then
+    if [ -r "$CONF/timecrate-secret.asc" ]; then
+      asuser cp "$CONF/timecrate-secret.asc" "$WORK/escrow-key.asc" \
+        || fail "could not stage the legacy GPG escrowed key (is $CONF readable by $TC_USER?)"
+    elif [ -n "${TIMECRATE_ESCROW_KEY_CMD:-}" ]; then
+      timeout 60 "$TIMECRATE_ESCROW_KEY_CMD" 2>/dev/null | asuser sh -c 'umask 077; cat > "$1"' _ "$WORK/escrow-key.asc" || true
+      asuser grep -q 'BEGIN PGP PRIVATE KEY BLOCK' "$WORK/escrow-key.asc" 2>/dev/null \
+        || fail "TIMECRATE_ESCROW_KEY_CMD did not return a secret key for legacy capstone recovery"
+    else
+      fail "could not stage legacy GPG key (missing $CONF/timecrate-secret.asc and TIMECRATE_ESCROW_KEY_CMD)"
+    fi
+    asuser cp "$CONF/timecrate-signing-public.asc" "$WORK/signing-pub.asc" 2>/dev/null || true
   fi
   # recover-in-vm.sh normally lives in /opt or /usr/share — OUTSIDE $HOME, where the confined snap
   # cannot see it at all. Copy it in and transfer from here like everything else.
@@ -394,7 +398,7 @@ if [ -z "$problem" ]; then
     fail "multipass could not launch $IMG as $VM even after restarting the daemon (hypervisor/daemon on this host, NOT a recovery failure)"
   else
     mp exec "$VM" -- mkdir -p /home/ubuntu/timecrate-in >/dev/null 2>&1
-    for f in kit.tar.zst.gpg kit.sha256 kit.meta.json escrow-key.asc signing-pub.asc pq-secret.pem pq-sign-public.pem mceliece-secret.pem pq-envelope.py; do
+    for f in kit.tar.zst.pq kit.tar.zst.gpg kit.sha256 kit.meta.json escrow-key.asc signing-pub.asc pq-secret.pem pq-sign-public.pem mceliece-secret.pem pq-envelope.py; do
       [ -s "$WORK/$f" ] || continue
       vm_put "$WORK/$f" "/home/ubuntu/timecrate-in/$f" || fail "staging $f into the VM did not land"
     done
